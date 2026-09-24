@@ -19,7 +19,7 @@ from tradingagents.agents.utils.agent_utils import (
 from tradingagents.agents.utils.structured import (
     NO_EXTERNAL_TOOLS,
     bind_structured,
-    invoke_structured_or_freetext,
+    invoke_structured_with_result,
 )
 
 
@@ -78,7 +78,7 @@ Write these sections, in this order, starting with the rating on its own line:
 
 {NO_EXTERNAL_TOOLS}{get_language_instruction()}"""
 
-        final_trade_decision = invoke_structured_or_freetext(
+        final_trade_decision, decision = invoke_structured_with_result(
             structured_llm,
             llm,
             prompt,
@@ -102,6 +102,9 @@ Write these sections, in this order, starting with the rating on its own line:
         return {
             "risk_debate_state": new_risk_debate_state,
             "final_trade_decision": final_trade_decision,
+            # None when the free-text fallback answered: execution then refuses
+            # to act rather than parse markdown.
+            "final_decision_structured": decision.model_dump(mode="json") if decision else None,
         }
 
     return portfolio_manager_node

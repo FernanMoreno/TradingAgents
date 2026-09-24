@@ -15,7 +15,7 @@ from tradingagents.agents.utils.agent_utils import (
 from tradingagents.agents.utils.structured import (
     NO_EXTERNAL_TOOLS,
     bind_structured,
-    invoke_structured_or_freetext,
+    invoke_structured_with_result,
 )
 
 
@@ -84,7 +84,7 @@ def create_trader(llm):
             },
         ]
 
-        trader_plan = invoke_structured_or_freetext(
+        trader_plan, proposal = invoke_structured_with_result(
             structured_llm,
             llm,
             messages,
@@ -95,6 +95,7 @@ def create_trader(llm):
         return {
             "messages": [AIMessage(content=trader_plan)],
             "trader_investment_plan": trader_plan,
+            "trader_proposal_structured": proposal.model_dump(mode="json") if proposal else None,
             "sender": name,
         }
 

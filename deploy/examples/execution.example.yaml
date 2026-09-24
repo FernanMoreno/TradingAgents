@@ -1,0 +1,26 @@
+# Copy to $TRADINGAGENTS_EXEC_HOME/execution.yaml (default ~/.tradingagents/execution/)
+# and fill every value. There are no defaults on purpose: a missing or invalid
+# limit disables execution. The values below are placeholders, not advice.
+
+limits:
+  allocated_capital: <capital the system may use, in USD>
+  max_position_pct: <max % of allocated capital in one ticker, 0-100>
+  max_concentration_pct: <max % of account equity in one ticker, 0-100>
+  max_daily_loss_pct: <daily loss, as % of allocated capital, that trips the kill switch>
+  max_orders_per_day: <integer>
+  price_band_pct: <limit price distance from the reference price, % (max 20)>
+  max_consecutive_failures: <broker/model failures before safe mode>
+
+# Large, liquid US equities only; long only.
+universe: [<TICKER>, <TICKER>]
+
+# table: size from rating_weights. llm_clipped: the Trader's "N%" sizing may
+# shrink the order, never grow it past the table.
+sizing_mode: table
+
+# Fraction (0-1) of the per-position cap for Buy/Overweight; for Underweight,
+# the fraction of the held position to sell. Hold does nothing; Sell exits.
+rating_weights:
+  Buy: <0-1>
+  Overweight: <0-1>
+  Underweight: <0-1>

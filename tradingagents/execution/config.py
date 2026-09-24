@@ -1,0 +1,72 @@
+"""Operator configuration for execution.
+
+Hard limits have no defaults: a missing or invalid value disables execution
+instead of trading under a guessed limit.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+
+class ExecutionDisabled(RuntimeError):
+    """Execution cannot run with the current configuration or state."""
+
+
+class HardLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    allocated_capital: float = Field(gt=0)
+    max_position_pct: float = Field(gt=0, le=100)
+    max_concentration_pct: float = Field(gt=0, le=100)
+    max_daily_loss_pct: float = Field(gt=0, le=100)
+    max_orders_per_day: int = Field(gt=0)
+    price_band_pct: float = Field(gt=0, le=20)
+    max_consecutive_failures: int = Field(gt=0)
+
+
+RatingKey = Literal["Buy", "Overweight", "Underweight"]
+
+
+class ExecutionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    limits: HardLimits
+    universe: list[str] = Field(min_length=1)
+    sizing_mode: Literal["table", "llm_clipped"]
+    rating_weights: dict[RatingKey, float]
+
+    @field_validator("universe")
+    @classmethod
+    def _normalize_universe(cls, value: list[str]) -> list[str]:
+        symbols = [s.strip().upper() for s in value if s and s.strip()]
+        if not symbols:
+            raise ValueError("universe must list at least one symbol")
+        return symbols
+
+    @field_validator("rating_weights")
+    @classmethod
+    def _weights_in_unit_interval(cls, value: dict[str, float]) -> dict[str, float]:
+        for rating, weight in value.items():
+            if not 0 <= weight <= 1:
+                raise ValueError(f"rating weight for {rating} must be within [0, 1]")
+        return value
+
+    def in_universe(self, ticker: str) -> bool:
+        return ticker.strip().upper() in self.universe
+
+
+def load_execution_config(path: str | Path) -> ExecutionConfig:
+    """Read ``execution.yaml``; any problem raises ``ExecutionDisabled``."""
+    try:
+        import yaml  # optional extra: tradingagents[execution]
+    except ImportError as exc:
+        raise ExecutionDisabled('install the execution extra: pip install "tradingagents[execution]"') from exc
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        return ExecutionConfig.model_validate(data)
+    except (OSError, yaml.YAMLError, ValidationError, TypeError) as exc:
+        raise ExecutionDisabled(f"execution config {path} is not usable: {exc}") from exc
