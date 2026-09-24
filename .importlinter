@@ -1,0 +1,16 @@
+[importlinter]
+root_packages =
+    tradingagents
+    cli
+
+# The graph decides; execution validates and routes. Dependency runs one way.
+[importlinter:contract:graph-does-not-know-execution]
+name = Agents and graph never import execution
+type = forbidden
+source_modules =
+    tradingagents.agents
+    tradingagents.graph
+    tradingagents.dataflows
+    tradingagents.llm_clients
+forbidden_modules =
+    tradingagents.execution

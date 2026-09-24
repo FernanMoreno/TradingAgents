@@ -71,6 +71,21 @@ def invoke_structured_or_freetext(
     shape). The same value is forwarded to the free-text path so the
     fallback sees the same input the structured call did.
     """
+    return invoke_structured_with_result(structured_llm, plain_llm, prompt, render, agent_name)[0]
+
+
+def invoke_structured_with_result(
+    structured_llm: Any | None,
+    plain_llm: Any,
+    prompt: Any,
+    render: Callable[[T], str],
+    agent_name: str,
+) -> tuple[str, T | None]:
+    """Like ``invoke_structured_or_freetext``, also returning the parsed model.
+
+    The model is ``None`` whenever the free-text fallback produced the text, so
+    callers that act on the decision never have to parse rendered markdown.
+    """
     if structured_llm is not None:
         try:
             result = structured_llm.invoke(prompt)
@@ -79,7 +94,7 @@ def invoke_structured_or_freetext(
                 # the tool, leaving the parser with nothing to return. Treat it
                 # as a structured miss and fall back, with a clear reason.
                 raise ValueError("structured output returned no parsed result")
-            return render(result)
+            return render(result), result
         except Exception as exc:
             if getattr(exc, "is_terminal_provider_error", False):
                 raise
@@ -89,4 +104,4 @@ def invoke_structured_or_freetext(
             )
 
     response = plain_llm.invoke(prompt)
-    return response.content
+    return response.content, None

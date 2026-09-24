@@ -33,11 +33,18 @@ dev = [
     "ruff>=0.15",
     "pytest>=8.0",
     "pytest-subtests>=0.13",
+    "pyyaml>=6.0",
+    "import-linter>=2.0",
 ]
 # Amazon Bedrock support (AWS SigV4 auth + boto3). Optional so the core install
 # stays lean: pip install "tradingagents[bedrock]".
 bedrock = [
     "langchain-aws>=1.5.0",
+]
+# Order execution (spec 006): Alpaca broker adapter and YAML operator config.
+execution = [
+    "alpaca-py>=0.40",
+    "pyyaml>=6.0",
 ]
 
 [project.scripts]
