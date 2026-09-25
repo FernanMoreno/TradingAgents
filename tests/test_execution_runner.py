@@ -42,10 +42,53 @@ def env(tmp_path):
     return store, AuditLog(store), FakeBroker(cash=10000.0, equity=10000.0, mode="paper")
 
 
+def _strong(ticker, trade_date, side):
+    from tradingagents.evidence.models import EvidenceSummary
+    return EvidenceSummary(ticker=ticker, strength="strong")
+
+
 def _run(env, graph, **kw):
     store, audit, broker = env
+    kw.setdefault("evidence_fn", _strong)
     return run_ticker(graph, "AAPL", "2026-09-25", CONFIG, broker, store, audit,
                       run_id="run-1", reference_price=lambda t: 100.0, **kw)
+
+
+@pytest.mark.unit
+def test_evidence_is_assessed_and_audited_for_buys(env):
+    store, audit, broker = env
+    calls = []
+
+    def weak(ticker, trade_date, side):
+        from tradingagents.evidence.models import EvidenceSummary
+        calls.append(side)
+        return EvidenceSummary(ticker=ticker, strength="weak")
+
+    outcome = _run(env, FakeGraph("Buy"), evidence_fn=weak)
+    assert calls == ["buy"]
+    assert outcome.intent.qty == 5  # default policy halves a weakly supported buy
+    types = [e["type"] for e in audit.events(intent_id=outcome.intent.intent_id)]
+    assert types == ["decision", "evidence", "gate", "submitted"]
+
+
+@pytest.mark.unit
+def test_evidence_is_not_assessed_for_sells(env):
+    store, audit, broker = env
+    broker.positions["AAPL"] = 4
+    calls = []
+    outcome = _run(env, FakeGraph("Sell"), evidence_fn=lambda *a: calls.append(a))
+    assert calls == [] and outcome.state == IntentState.SUBMITTED
+
+
+@pytest.mark.unit
+def test_evidence_failure_counts_as_none_and_never_crashes_the_run(env):
+    store, audit, broker = env
+
+    def boom(*a):
+        raise RuntimeError("news vendor down")
+
+    outcome = _run(env, FakeGraph("Buy"), evidence_fn=boom)
+    assert outcome.state == IntentState.SUBMITTED and outcome.intent.qty == 5
 
 
 @pytest.mark.unit
@@ -55,7 +98,7 @@ def test_buy_decision_reaches_the_paper_broker_and_is_audited(env):
     assert outcome.state == IntentState.SUBMITTED
     assert broker.find_order(outcome.intent.client_order_id) is not None
     types = [e["type"] for e in audit.events(intent_id=outcome.intent.intent_id)]
-    assert types == ["decision", "gate", "submitted"]
+    assert types == ["decision", "evidence", "gate", "submitted"]
     assert audit.verify() == (True, None)
 
 

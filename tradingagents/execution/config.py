@@ -31,6 +31,24 @@ class HardLimits(BaseModel):
 RatingKey = Literal["Buy", "Overweight", "Underweight"]
 
 
+class EvidencePolicy(BaseModel):
+    """How much news evidence a new position needs (FR-033).
+
+    Unlike hard limits these have defaults, chosen to fail safe: a buy without
+    strong evidence is halved.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    weak_action: Literal["reduce", "block"] = "reduce"
+    weak_fraction: float = Field(default=0.5, gt=0, le=1)
+    min_independent_sources: int = Field(default=2, ge=1)
+    market_move_pct: float = Field(default=1.0, ge=0)
+    volume_ratio: float = Field(default=1.5, ge=0)
+    lookback_days: int = Field(default=7, ge=1, le=30)
+
+
 class ExecutionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -38,6 +56,7 @@ class ExecutionConfig(BaseModel):
     universe: list[str] = Field(min_length=1)
     sizing_mode: Literal["table", "llm_clipped"]
     rating_weights: dict[RatingKey, float]
+    evidence: EvidencePolicy = Field(default_factory=EvidencePolicy)
 
     @field_validator("universe")
     @classmethod

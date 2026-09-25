@@ -61,6 +61,27 @@ def _extract_article_data(article: dict) -> dict:
         }
 
 
+def fetch_news_items(ticker: str, start_date: str, end_date: str) -> list:
+    """Window-filtered articles for ``ticker`` as structured ``NewsItem`` objects.
+
+    Used by the evidence layer, which must see publisher and link separately
+    rather than a rendered report. Same query and window rule as the text path.
+    """
+    from tradingagents.evidence.models import NewsItem
+
+    article_limit = get_config()["news_article_limit"]
+    stock = yf.Ticker(normalize_symbol(ticker))
+    news = yf_retry(lambda: stock.get_news(count=article_limit)) or []
+    start_dt = datetime.strptime(start_date, "%Y-%m-%d")
+    end_dt = datetime.strptime(end_date, "%Y-%m-%d")
+    items = []
+    for article in news:
+        data = _extract_article_data(article)
+        if in_window(data["pub_date"], start_dt, end_dt):
+            items.append(NewsItem(**data))
+    return items
+
+
 def get_news_yfinance(
     ticker: str,
     start_date: str,

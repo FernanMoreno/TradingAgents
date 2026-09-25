@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from tradingagents.evidence.models import EvidenceSummary
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.broker.port import BrokerError, BrokerPort, BrokerUnknownResult
 from tradingagents.execution.config import ExecutionConfig
 from tradingagents.execution.gate import evaluate
 from tradingagents.execution.intents import build_intent
-from tradingagents.execution.models import BrokerSnapshot, IntentState, OrderIntent
+from tradingagents.execution.models import BrokerSnapshot, IntentState, OrderIntent, OrderSide
 from tradingagents.execution.store import ExecutionStore
 from tradingagents.portfolio import PortfolioContext, Position
+
+logger = logging.getLogger(__name__)
 
 LEASE_TTL_SECONDS = 3600
 _ALREADY_SENT = {IntentState.SUBMITTING, IntentState.SUBMITTED, IntentState.UNKNOWN}
@@ -33,9 +37,21 @@ def portfolio_from_snapshot(snapshot: BrokerSnapshot) -> PortfolioContext:
     )
 
 
+def _assess(evidence_fn, intent: OrderIntent) -> EvidenceSummary | None:
+    """Evidence only matters for new exposure; a failing assessment counts as none."""
+    if evidence_fn is None or intent.side != OrderSide.BUY:
+        return None
+    try:
+        return evidence_fn(intent.ticker, intent.trade_date, intent.side.value)
+    except Exception as exc:  # a news vendor outage must not stop the run
+        logger.warning("evidence assessment failed for %s: %s", intent.ticker, exc)
+        return EvidenceSummary(ticker=intent.ticker, strength="none", reason=f"assessment_error: {exc}")
+
+
 def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, broker: BrokerPort,
                store: ExecutionStore, audit: AuditLog, run_id: str,
-               reference_price: Callable[[str], float]) -> RunOutcome:
+               reference_price: Callable[[str], float],
+               evidence_fn: Callable[[str, str, str], EvidenceSummary] | None = None) -> RunOutcome:
     if not store.acquire_lease(run_id, LEASE_TTL_SECONDS):
         return RunOutcome(None, None, "lease_held")
     try:
@@ -65,7 +81,10 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
 
         audit.append("decision", {"ticker": ticker, "rating": intent.rating, "qty": intent.qty,
                                   "sizing_source": intent.sizing_source}, intent_id=intent.intent_id)
-        result = evaluate(intent, snapshot, config, store)
+        evidence = _assess(evidence_fn, intent) if config.evidence.enabled else None
+        if evidence is not None:
+            audit.append("evidence", evidence.model_dump(), intent_id=intent.intent_id)
+        result = evaluate(intent, snapshot, config, store, evidence=evidence)
         audit.append("gate", {"ok": result.ok, "reason": result.reason, "qty": result.intent.qty},
                      intent_id=intent.intent_id)
         if not result.ok:

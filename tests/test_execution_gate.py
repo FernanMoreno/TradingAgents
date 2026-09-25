@@ -19,6 +19,8 @@ def _config(**overrides):
         "universe": ["AAPL", "MSFT"],
         "sizing_mode": "table",
         "rating_weights": {"Buy": 1.0, "Overweight": 0.5, "Underweight": 0.5},
+        # The evidence rule has its own tests (test_execution_evidence_rule.py).
+        "evidence": {"enabled": False},
     }
     data.update(overrides)
     return ExecutionConfig.model_validate(data)

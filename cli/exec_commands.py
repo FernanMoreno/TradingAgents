@@ -82,6 +82,28 @@ def _reference_price(ticker: str) -> float:
     return float(data["Close"].iloc[-1])
 
 
+def _evidence_fn(graph, config):
+    """News -> quarantine (graph's quick LLM) -> corroboration + market reaction."""
+    from datetime import datetime, timedelta
+
+    from tradingagents.dataflows.stockstats_utils import load_ohlcv
+    from tradingagents.dataflows.yfinance_news import fetch_news_items
+    from tradingagents.evidence.assess import assess_evidence
+    from tradingagents.evidence.quarantine import QuarantineExtractor
+
+    policy = config.evidence
+    extractor = QuarantineExtractor(graph.quick_thinking_llm)
+
+    def assess(ticker: str, trade_date: str, side: str):
+        start = (datetime.strptime(trade_date, "%Y-%m-%d") - timedelta(days=policy.lookback_days))
+        items = fetch_news_items(ticker, start.strftime("%Y-%m-%d"), trade_date)
+        return assess_evidence(ticker, side, items, extractor, load_ohlcv(ticker, trade_date),
+                               policy.min_independent_sources, policy.market_move_pct,
+                               policy.volume_ratio)
+
+    return assess
+
+
 @exec_app.command("run")
 def run(
     tickers: str = typer.Option(..., "--tickers", help="Comma-separated tickers from the universe"),
@@ -121,10 +143,12 @@ def run(
     # Deterministic per date: rerunning the same day yields the same
     # client_order_id, so an already-sent order is never sent twice.
     run_id = f"exec-{trade_date}"
+    evidence_fn = _evidence_fn(graph, config) if config.evidence.enabled else None
 
     for ticker in [t.strip().upper() for t in tickers.split(",") if t.strip()]:
         outcome = run_ticker(graph, ticker, trade_date, config, broker, store, audit,
-                             run_id=run_id, reference_price=_reference_price)
+                             run_id=run_id, reference_price=_reference_price,
+                             evidence_fn=evidence_fn)
         qty = outcome.intent.qty if outcome.intent else "-"
         state = outcome.state.value if outcome.state else "none"
         console.print(f"{ticker}: {state} qty={qty} reason={outcome.reason or '-'}")

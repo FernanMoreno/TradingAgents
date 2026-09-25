@@ -24,3 +24,16 @@ rating_weights:
   Buy: <0-1>
   Overweight: <0-1>
   Underweight: <0-1>
+
+# Optional. Evidence needed for NEW exposure (buys); sells are never blocked.
+# A buy is "strong" only if an event in its direction is corroborated (a
+# company/regulator release, or N independent outlets) and the market moved
+# with it. Otherwise weak_action applies. Defaults shown.
+evidence:
+  enabled: true
+  weak_action: reduce        # reduce | block
+  weak_fraction: 0.5         # share of the size kept when reducing
+  min_independent_sources: 2
+  market_move_pct: 1.0       # min % move in the event's direction
+  volume_ratio: 1.5          # min volume vs its 20-day average
+  lookback_days: 7

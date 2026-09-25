@@ -14,3 +14,14 @@ source_modules =
     tradingagents.llm_clients
 forbidden_modules =
     tradingagents.execution
+
+# Evidence is a leaf: rules and quarantine only, usable by graph or execution.
+[importlinter:contract:evidence-is-a-leaf]
+name = Evidence imports neither execution nor graph
+type = forbidden
+source_modules =
+    tradingagents.evidence
+forbidden_modules =
+    tradingagents.execution
+    tradingagents.graph
+    tradingagents.agents
