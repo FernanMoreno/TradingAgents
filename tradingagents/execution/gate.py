@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from tradingagents.evidence.models import EvidenceSummary
 from tradingagents.execution.config import ExecutionConfig
 from tradingagents.execution.models import BrokerSnapshot, OrderIntent, OrderSide
 from tradingagents.execution.store import ExecutionStore
@@ -26,7 +27,8 @@ def _reject(intent: OrderIntent, reason: str) -> GateResult:
 
 
 def evaluate(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionConfig,
-             store: ExecutionStore) -> GateResult:
+             store: ExecutionStore, evidence: EvidenceSummary | None = None) -> GateResult:
+    """``evidence`` of None means it was not assessed, which counts as ``none``."""
     limits = config.limits
     reducing = intent.side == OrderSide.SELL
 
@@ -66,4 +68,13 @@ def evaluate(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionCon
     if qty <= 0:
         reason = "insufficient_cash" if snapshot.cash < intent.limit_price else "position_limit"
         return _reject(intent, reason)
+
+    # FR-033: new exposure without strong, corroborated evidence is cut or blocked.
+    policy = config.evidence
+    if policy.enabled and (evidence is None or evidence.strength != "strong"):
+        if policy.weak_action == "block":
+            return _reject(intent, "weak_evidence")
+        qty = math.floor(qty * policy.weak_fraction)
+        if qty <= 0:
+            return _reject(intent, "weak_evidence")
     return GateResult(ok=True, intent=intent.model_copy(update={"qty": qty}))
