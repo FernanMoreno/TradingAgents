@@ -19,6 +19,10 @@ class IntentState(str, Enum):
     SUBMITTED = "submitted"
     UNKNOWN = "unknown"
     FAILED = "failed"
+    PENDING_APPROVAL = "pending_approval"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
 
 
 class OrderIntent(BaseModel):
@@ -36,6 +40,12 @@ class OrderIntent(BaseModel):
     mode: str
     state: IntentState = IntentState.PROPOSED
     reason: str | None = None
+    # Approval (US2): set when the intent waits for a human.
+    expires_at: float | None = None
+    nonce: str | None = None
+    policy_hash: str | None = None
+    approval_reason: str | None = None
+    evidence_strength: str | None = None
 
 
 class BrokerSnapshot(BaseModel):

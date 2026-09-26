@@ -27,8 +27,13 @@ def _reject(intent: OrderIntent, reason: str) -> GateResult:
 
 
 def evaluate(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionConfig,
-             store: ExecutionStore, evidence: EvidenceSummary | None = None) -> GateResult:
-    """``evidence`` of None means it was not assessed, which counts as ``none``."""
+             store: ExecutionStore, evidence: EvidenceSummary | None = None,
+             apply_evidence: bool = True) -> GateResult:
+    """``evidence`` of None means it was not assessed, which counts as ``none``.
+
+    ``apply_evidence=False`` re-checks an already-sized intent (after human
+    approval) without cutting it a second time for weak evidence.
+    """
     limits = config.limits
     reducing = intent.side == OrderSide.SELL
 
@@ -71,7 +76,7 @@ def evaluate(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionCon
 
     # FR-033: new exposure without strong, corroborated evidence is cut or blocked.
     policy = config.evidence
-    if policy.enabled and (evidence is None or evidence.strength != "strong"):
+    if apply_evidence and policy.enabled and (evidence is None or evidence.strength != "strong"):
         if policy.weak_action == "block":
             return _reject(intent, "weak_evidence")
         qty = math.floor(qty * policy.weak_fraction)
