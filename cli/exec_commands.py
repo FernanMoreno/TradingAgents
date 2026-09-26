@@ -223,11 +223,14 @@ def _evidence_fn(graph, config):
 
 @exec_app.command("run")
 def run(
-    tickers: str = typer.Option(..., "--tickers", help="Comma-separated tickers from the universe"),
+    tickers: str = typer.Option(None, "--tickers", help="Comma-separated tickers from the universe"),
+    universe: bool = typer.Option(False, "--universe", help="Run every ticker in execution.yaml"),
     date: str = typer.Option(None, "--date", help="Analysis date YYYY-MM-DD (default today)"),
     analysts: str = typer.Option(None, "--analysts", help="Comma-separated analysts; omit for all four"),
     confirm: bool = typer.Option(False, "--confirm",
                                  help="Ask here in the terminal for orders that need approval"),
+    skip_if_closed: bool = typer.Option(False, "--skip-if-closed",
+                                        help="Do nothing (and spend no tokens) if the market is closed"),
 ):
     """Analyze each ticker against the broker book; send or queue gated paper orders."""
     mode = (os.environ.get("TRADINGAGENTS_EXEC_MODE") or "paper").strip().lower()
@@ -240,6 +243,16 @@ def run(
         console.print(f"[red]Execution disabled:[/red] {exc}")
         raise typer.Exit(code=DISABLED) from None
 
+    if universe:
+        names = list(config.universe)
+    elif tickers:
+        names = [t.strip().upper() for t in tickers.split(",") if t.strip()]
+    else:
+        names = []
+    if not names:
+        console.print("Pass --tickers AAPL,MSFT or --universe.", markup=False)
+        raise typer.Exit(code=2)
+
     store = _store()
     if store.kill_switch().active:
         console.print("[red]Kill switch is active; nothing will be sent.[/red]")
@@ -251,27 +264,39 @@ def run(
     from tradingagents.default_config import DEFAULT_CONFIG
     from tradingagents.execution.pending import process_pending
     from tradingagents.execution.runner import run_ticker
-    from tradingagents.graph.trading_graph import TradingAgentsGraph
+    from tradingagents.execution.schedule import run_universe
 
     broker = _broker()
+    audit = AuditLog(store)
+    # Checked before the graph is built: a closed market costs no tokens.
+    if skip_if_closed and not broker.clock().is_open:
+        audit.append("run_skipped", {"reason": "market_closed", "tickers": names})
+        console.print("Market closed; nothing to do.")
+        return
+
+    from tradingagents.graph.trading_graph import TradingAgentsGraph
+
     policies = _policies()
     _client, notifier = _telegram(policies.current)
     kwargs = {"config": DEFAULT_CONFIG.copy()}
     if analysts:
         kwargs["selected_analysts"] = [a.strip().lower() for a in analysts.split(",") if a.strip()]
     graph = TradingAgentsGraph(**kwargs)
-    audit = AuditLog(store)
     trade_date = date or get_current_date()
     # Deterministic per date: rerunning the same day yields the same
     # client_order_id, so an already-sent order is never sent twice.
     run_id = f"exec-{trade_date}"
     evidence_fn = _evidence_fn(graph, config) if config.evidence.enabled else None
 
-    for ticker in [t.strip().upper() for t in tickers.split(",") if t.strip()]:
+    def run_one(ticker: str):
         outcome = run_ticker(graph, ticker, trade_date, config, broker, store, audit,
                              run_id=run_id, reference_price=_reference_price,
                              evidence_fn=evidence_fn, approval=policies.current(),
                              notify=notifier)
+        _report(ticker, outcome)
+        return outcome
+
+    def _report(ticker, outcome):
         qty = outcome.intent.qty if outcome.intent else "-"
         state = outcome.state.value if outcome.state else "none"
         console.print(f"{ticker}: {state} qty={qty} reason={outcome.reason or '-'}")
@@ -282,6 +307,11 @@ def run(
             _decide(intent.intent_id, "approve" if typer.confirm(question) else "reject")
             for line in process_pending(store, broker, config, audit, now=_time.time()):
                 console.print(line)
+
+    # The market was already checked above when --skip-if-closed was given.
+    summary = run_universe(names, run_one, market_open=None, audit=audit)
+    for ticker, message in summary.errors:
+        console.print(f"[yellow]{ticker}: failed ({message}); the other tickers ran.[/yellow]")
 
 
 @exec_app.command("daemon")

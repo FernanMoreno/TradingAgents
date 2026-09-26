@@ -105,6 +105,38 @@ def test_daemon_once_processes_the_queue_without_telegram(home, monkeypatch):
     assert store.get_intent("abc").state == IntentState.SUBMITTED
 
 
+_EXEC_YAML = (
+    "limits: {allocated_capital: 10000, max_position_pct: 10, max_concentration_pct: 25,"
+    " max_daily_loss_pct: 2, max_orders_per_day: 5, price_band_pct: 1,"
+    " max_consecutive_failures: 3}\nuniverse: [AAPL, MSFT]\nsizing_mode: table\n"
+    "rating_weights: {Buy: 1.0}\n"
+)
+
+
+@pytest.mark.unit
+def test_run_needs_tickers_or_universe(home):
+    (home / "execution.yaml").write_text(_EXEC_YAML, encoding="utf-8")
+    result = runner.invoke(exec_app, ["run"])
+    assert result.exit_code == 2 and "--universe" in result.output
+
+
+@pytest.mark.unit
+def test_skip_if_closed_exits_before_building_the_graph(home, monkeypatch):
+    import cli.exec_commands as ec
+    from tradingagents.execution.broker.fake import FakeBroker
+
+    (home / "execution.yaml").write_text(_EXEC_YAML, encoding="utf-8")
+    monkeypatch.setattr(ec, "_broker", lambda: FakeBroker(cash=1.0, equity=1.0, market_open=False))
+
+    def no_graph(*a, **k):
+        raise AssertionError("graph must not be built when the market is closed")
+
+    monkeypatch.setattr("tradingagents.graph.trading_graph.TradingAgentsGraph", no_graph)
+    result = runner.invoke(exec_app, ["run", "--universe", "--skip-if-closed"])
+    assert result.exit_code == 0, result.output
+    assert "market closed" in result.output.lower()
+
+
 @pytest.mark.unit
 def test_run_without_config_exits_with_code_3(home):
     result = runner.invoke(exec_app, ["run", "--tickers", "AAPL"])

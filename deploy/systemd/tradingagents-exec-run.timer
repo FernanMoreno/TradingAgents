@@ -1,0 +1,11 @@
+[Unit]
+Description=Run TradingAgents execution 45 minutes after the US market opens
+
+[Timer]
+# 10:15 New York time, Monday to Friday. The run itself skips market holidays.
+OnCalendar=Mon..Fri *-*-* 10:15:00 America/New_York
+# A missed run (PC off) is not replayed later in the day.
+Persistent=false
+
+[Install]
+WantedBy=timers.target
