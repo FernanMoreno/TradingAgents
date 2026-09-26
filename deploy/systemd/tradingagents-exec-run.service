@@ -1,0 +1,11 @@
+[Unit]
+Description=TradingAgents daily execution run over the configured universe
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+# --skip-if-closed: holidays and early closes cost no LLM tokens.
+ExecStart=@REPO@/.venv/bin/tradingagents exec run --universe --skip-if-closed
+TimeoutStartSec=4h
