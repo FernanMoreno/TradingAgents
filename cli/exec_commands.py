@@ -86,6 +86,7 @@ def _evidence_fn(graph, config):
     """News -> quarantine (graph's quick LLM) -> corroboration + market reaction."""
     from datetime import datetime, timedelta
 
+    from tradingagents.dataflows.sec_edgar import fetch_8k_items
     from tradingagents.dataflows.stockstats_utils import load_ohlcv
     from tradingagents.dataflows.yfinance_news import fetch_news_items
     from tradingagents.evidence.assess import assess_evidence
@@ -97,6 +98,10 @@ def _evidence_fn(graph, config):
     def assess(ticker: str, trade_date: str, side: str):
         start = (datetime.strptime(trade_date, "%Y-%m-%d") - timedelta(days=policy.lookback_days))
         items = fetch_news_items(ticker, start.strftime("%Y-%m-%d"), trade_date)
+        try:
+            items += fetch_8k_items(ticker, start.strftime("%Y-%m-%d"), trade_date)
+        except Exception as exc:  # tier-1 filings are extra evidence, not a precondition
+            console.print(f"[yellow]SEC 8-K lookup failed for {ticker}: {exc}[/yellow]")
         return assess_evidence(ticker, side, items, extractor, load_ohlcv(ticker, trade_date),
                                policy.min_independent_sources, policy.market_move_pct,
                                policy.volume_ratio)

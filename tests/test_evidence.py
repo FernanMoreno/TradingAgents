@@ -177,6 +177,17 @@ def test_same_publisher_twice_counts_once():
 
 
 @pytest.mark.unit
+def test_tier1_filing_confirms_same_type_in_any_direction():
+    # An 8-K proves the earnings event happened; the outlet supplies the direction.
+    groups = corroborate([_event("Reuters", "positive"),
+                          _event("SEC EDGAR", "neutral", tier=1)], min_independent_sources=2)
+    assert groups[("earnings", "positive")].corroborated
+    assert not corroborate([_event("Reuters", "positive"),
+                            _event("SEC EDGAR", "neutral", tier=1, event_type="legal")],
+                           2)[("earnings", "positive")].corroborated
+
+
+@pytest.mark.unit
 def test_tier1_corroborates_alone_and_social_never_counts():
     assert corroborate([_event("Business Wire")], 2)[("earnings", "positive")].corroborated
     groups = corroborate([_event("Blog A", tier=3), _event("Blog B", tier=3)], 2)

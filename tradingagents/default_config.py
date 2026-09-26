@@ -27,6 +27,7 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_OPENAI_REASONING_EFFORT": "openai_reasoning_effort",
     "TRADINGAGENTS_ANTHROPIC_EFFORT":        "anthropic_effort",
     "TRADINGAGENTS_OPENCODE_GO_SESSION_ID":  "opencode_go_session_id",
+    "TRADINGAGENTS_EVIDENCE_QUARANTINE":     "evidence_quarantine",
 }
 
 
@@ -110,6 +111,11 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # unbounded reasoning/output and hangs or trips a gateway idle timeout
     # (e.g. some deepseek-v4-flash deployments, #1204).
     "max_tokens": None,
+    # Evidence quarantine (spec 006, FR-030): when True, the news tools hand the
+    # agents extracted events (type, direction, source tier) instead of article
+    # text, so instructions hidden in an article never reach them. Costs one
+    # quick-LLM call per news lookup and drops headline detail.
+    "evidence_quarantine": False,
     # Checkpoint/resume: when True, LangGraph saves state after each node
     # so a crashed run can resume from the last successful step.
     "checkpoint_enabled": False,

@@ -21,7 +21,7 @@ import json
 import logging
 import os
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from importlib import metadata
 from pathlib import Path
 
@@ -132,6 +132,68 @@ def _cached_json(url: str, name: str) -> dict:
     temp.write_text(json.dumps(data), encoding="utf-8")
     os.replace(temp, path)
     return data
+
+
+_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
+_8K_FORMS = ("8-K", "8-K/A")
+# Form 8-K item codes (https://www.sec.gov/files/form8-k.pdf), as short names.
+_8K_ITEMS = {
+    "1.01": "Entry into a Material Definitive Agreement",
+    "1.02": "Termination of a Material Definitive Agreement",
+    "1.03": "Bankruptcy or Receivership",
+    "1.05": "Material Cybersecurity Incident",
+    "2.01": "Completion of Acquisition or Disposition of Assets",
+    "2.02": "Results of Operations and Financial Condition",
+    "2.03": "Creation of a Direct Financial Obligation",
+    "2.04": "Triggering Events That Accelerate an Obligation",
+    "2.05": "Costs Associated with Exit or Disposal Activities",
+    "2.06": "Material Impairments",
+    "3.01": "Notice of Delisting or Failure to Satisfy a Listing Rule",
+    "3.02": "Unregistered Sales of Equity Securities",
+    "3.03": "Material Modification to Rights of Security Holders",
+    "4.01": "Changes in Registrant's Certifying Accountant",
+    "4.02": "Non-Reliance on Previously Issued Financial Statements",
+    "5.01": "Changes in Control of Registrant",
+    "5.02": "Departure or Appointment of Directors or Officers",
+    "5.03": "Amendments to Articles of Incorporation or Bylaws",
+    "5.07": "Submission of Matters to a Vote of Security Holders",
+    "7.01": "Regulation FD Disclosure",
+    "8.01": "Other Events",
+    "9.01": "Financial Statements and Exhibits",
+}
+
+
+def fetch_8k_items(ticker: str, start_date: str, end_date: str) -> list:
+    """8-K filings filed inside [start_date, end_date] as tier-1 ``NewsItem``s.
+
+    Point-in-time: a filing counts from its filing date, so nothing filed after
+    ``end_date`` is visible. The item codes say what kind of event it reports.
+    """
+    from tradingagents.evidence.models import NewsItem
+
+    cik = cik_for(ticker)
+    if cik is None:
+        return []
+    recent = _cached_json(_SUBMISSIONS_URL.format(cik=cik), f"submissions_{cik}.json")
+    recent = (recent.get("filings") or {}).get("recent") or {}
+    forms = recent.get("form") or []
+    items = []
+    for i, form in enumerate(forms):
+        filed = recent["filingDate"][i]
+        if form not in _8K_FORMS or not start_date <= filed <= end_date:
+            continue
+        codes = [c.strip() for c in (recent.get("items") or [""] * len(forms))[i].split(",") if c.strip()]
+        names = [_8K_ITEMS.get(c, f"Item {c}") for c in codes if c != "9.01"] or ["Current report"]
+        accession = recent["accessionNumber"][i].replace("-", "")
+        link = (f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession}/"
+                f"{recent['primaryDocument'][i]}")
+        items.append(NewsItem(
+            title=f"Form {form}: " + "; ".join(names),
+            summary=f"{ticker.upper()} filed a Form {form} with the SEC on {filed}. Items: {', '.join(codes)}.",
+            publisher="SEC EDGAR", link=link,
+            pub_date=datetime.strptime(filed, "%Y-%m-%d").replace(tzinfo=timezone.utc),
+        ))
+    return items
 
 
 def cik_for(ticker: str) -> str | None:
