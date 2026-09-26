@@ -7,20 +7,27 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Annotated
 
 import typer
 from rich.console import Console
 
+from tradingagents.execution.approval import ApprovalPolicy, PolicyStore
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.config import ExecutionDisabled, load_execution_config
+from tradingagents.execution.models import IntentState
 from tradingagents.execution.store import ExecutionStore
 
 console = Console()
 exec_app = typer.Typer(help="Order execution behind the deterministic risk gate (paper only for now).")
 kill_app = typer.Typer(help="Kill switch: block every new order until an operator turns it off.")
 audit_app = typer.Typer(help="Inspect and verify the hash-chained audit ledger.")
+policy_app = typer.Typer(help="Approval policy: which orders wait for a human (applies without restart).")
+queue_app = typer.Typer(help="Orders waiting for approval.")
 exec_app.add_typer(kill_app, name="kill")
 exec_app.add_typer(audit_app, name="audit")
+exec_app.add_typer(policy_app, name="policy")
+exec_app.add_typer(queue_app, name="queue")
 
 DISABLED = 3
 
@@ -32,6 +39,111 @@ def _home() -> Path:
 
 def _store() -> ExecutionStore:
     return ExecutionStore(_home() / "state.db")
+
+
+def _policies() -> PolicyStore:
+    return PolicyStore(_home() / "approval_policy.yaml")
+
+
+def _broker():
+    from tradingagents.execution.broker.alpaca import AlpacaBroker
+
+    return AlpacaBroker(paper=True, api_key=os.environ.get("ALPACA_API_KEY"),
+                        secret_key=os.environ.get("ALPACA_SECRET_KEY"))
+
+
+def _telegram(policy_source):
+    """(client, notifier) when TELEGRAM_BOT_TOKEN is set, else (None, None)."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        return None, None
+    from tradingagents.execution.telegram import TelegramClient, TelegramNotifier
+
+    client = TelegramClient(token)
+    return client, TelegramNotifier(client, policy_source)
+
+
+# --- approval policy -------------------------------------------------------------
+
+
+@policy_app.command("show")
+def policy_show():
+    import yaml
+
+    policies = _policies()
+    policy = policies.current()
+    console.print(yaml.safe_dump(policy.model_dump(), sort_keys=False).rstrip(), markup=False)
+    console.print(f"# hash {policy.hash()}", markup=False)
+    if policies.last_error:
+        console.print(f"[yellow]{policies.last_error}[/yellow]")
+
+
+@policy_app.command("set")
+def policy_set(assignments: Annotated[list[str], typer.Argument(
+        help="key=value, e.g. mode=rules telegram.allowed_chat_ids=[123]")]):
+    import yaml
+    from pydantic import ValidationError
+
+    policies = _policies()
+    data = policies.current().model_dump()
+    for item in assignments:
+        key, sep, raw = item.partition("=")
+        if not sep:
+            console.print(f"[red]Expected key=value, got {item!r}[/red]")
+            raise typer.Exit(code=2)
+        target = data
+        *parents, leaf = key.strip().split(".")
+        for part in parents:
+            target = target.setdefault(part, {})
+        target[leaf] = yaml.safe_load(raw)
+    try:
+        policy = ApprovalPolicy.model_validate(data)
+    except ValidationError as exc:
+        console.print(f"[red]Invalid policy, nothing changed:[/red] {exc}")
+        raise typer.Exit(code=2) from None
+    policies.save(policy)
+    AuditLog(_store()).append("policy_changed", {"hash": policy.hash(), "mode": policy.mode})
+    console.print(f"Policy saved (mode {policy.mode}, hash {policy.hash()}).")
+
+
+# --- approval queue --------------------------------------------------------------
+
+
+@queue_app.command("list")
+def queue_list():
+    import time as _time
+
+    pending = _store().list_by_state(IntentState.PENDING_APPROVAL)
+    if not pending:
+        console.print("No orders waiting for approval.")
+    for intent in pending:
+        minutes = max(0, int(((intent.expires_at or 0) - _time.time()) / 60))
+        console.print(f"{intent.intent_id}  {intent.ticker} {intent.side.value.upper()} {intent.qty} "
+                      f"@ {intent.limit_price:.2f}  evidence={intent.evidence_strength or '-'}  "
+                      f"why={intent.approval_reason}  expires in {minutes} min")
+
+
+def _decide(intent_id: str, decision: str) -> None:
+    store = _store()
+    actor = os.environ.get("USER") or "operator"
+    ok, reason = store.decide(intent_id, decision, channel="cli", actor=actor)
+    if not ok:
+        console.print(f"[red]Not applied:[/red] {reason}")
+        raise typer.Exit(code=1)
+    AuditLog(store).append("approval", {"decision": decision, "channel": "cli", "actor": actor},
+                           intent_id=intent_id)
+    console.print(f"{intent_id}: {reason}. Approved orders are sent by `exec daemon` "
+                  "(or right away by `exec run --confirm`) after a final risk check.")
+
+
+@queue_app.command("approve")
+def queue_approve(intent_id: str):
+    _decide(intent_id, "approve")
+
+
+@queue_app.command("reject")
+def queue_reject(intent_id: str):
+    _decide(intent_id, "reject")
 
 
 @kill_app.command("on")
@@ -114,8 +226,10 @@ def run(
     tickers: str = typer.Option(..., "--tickers", help="Comma-separated tickers from the universe"),
     date: str = typer.Option(None, "--date", help="Analysis date YYYY-MM-DD (default today)"),
     analysts: str = typer.Option(None, "--analysts", help="Comma-separated analysts; omit for all four"),
+    confirm: bool = typer.Option(False, "--confirm",
+                                 help="Ask here in the terminal for orders that need approval"),
 ):
-    """Analyze each ticker against the broker book and send gated paper orders."""
+    """Analyze each ticker against the broker book; send or queue gated paper orders."""
     mode = (os.environ.get("TRADINGAGENTS_EXEC_MODE") or "paper").strip().lower()
     if mode != "paper":
         console.print("[red]Only paper execution is enabled in this version.[/red]")
@@ -131,14 +245,17 @@ def run(
         console.print("[red]Kill switch is active; nothing will be sent.[/red]")
         raise typer.Exit(code=DISABLED)
 
+    import time as _time
+
     from tradingagents.dataflows.utils import get_current_date
     from tradingagents.default_config import DEFAULT_CONFIG
-    from tradingagents.execution.broker.alpaca import AlpacaBroker
+    from tradingagents.execution.pending import process_pending
     from tradingagents.execution.runner import run_ticker
     from tradingagents.graph.trading_graph import TradingAgentsGraph
 
-    broker = AlpacaBroker(paper=True, api_key=os.environ.get("ALPACA_API_KEY"),
-                          secret_key=os.environ.get("ALPACA_SECRET_KEY"))
+    broker = _broker()
+    policies = _policies()
+    _client, notifier = _telegram(policies.current)
     kwargs = {"config": DEFAULT_CONFIG.copy()}
     if analysts:
         kwargs["selected_analysts"] = [a.strip().lower() for a in analysts.split(",") if a.strip()]
@@ -153,7 +270,62 @@ def run(
     for ticker in [t.strip().upper() for t in tickers.split(",") if t.strip()]:
         outcome = run_ticker(graph, ticker, trade_date, config, broker, store, audit,
                              run_id=run_id, reference_price=_reference_price,
-                             evidence_fn=evidence_fn)
+                             evidence_fn=evidence_fn, approval=policies.current(),
+                             notify=notifier)
         qty = outcome.intent.qty if outcome.intent else "-"
         state = outcome.state.value if outcome.state else "none"
         console.print(f"{ticker}: {state} qty={qty} reason={outcome.reason or '-'}")
+        if confirm and outcome.state == IntentState.PENDING_APPROVAL:
+            intent = outcome.intent
+            question = (f"Send {intent.side.value.upper()} {intent.qty} {intent.ticker} @ "
+                        f"{intent.limit_price:.2f} (evidence {intent.evidence_strength or '-'})?")
+            _decide(intent.intent_id, "approve" if typer.confirm(question) else "reject")
+            for line in process_pending(store, broker, config, audit, now=_time.time()):
+                console.print(line)
+
+
+@exec_app.command("daemon")
+def daemon(
+    interval: int = typer.Option(15, "--interval", help="Seconds between queue passes"),
+    once: bool = typer.Option(False, "--once", help="Run a single pass and exit"),
+):
+    """Always-on worker: Telegram approvals, expiries, sending approved orders."""
+    import time as _time
+
+    from tradingagents.execution.pending import process_pending
+
+    try:
+        config = load_execution_config(_home() / "execution.yaml")
+    except ExecutionDisabled as exc:
+        console.print(f"[red]Execution disabled:[/red] {exc}")
+        raise typer.Exit(code=DISABLED) from None
+    store, policies = _store(), _policies()
+    audit, broker = AuditLog(store), _broker()
+    client, notifier = _telegram(policies.current)
+    if client is None:
+        console.print("Telegram disabled (TELEGRAM_BOT_TOKEN not set); approve with `exec queue`.")
+    offset, last_error = 0, None
+
+    while True:
+        policy = policies.current()
+        if policies.last_error and policies.last_error != last_error:
+            last_error = policies.last_error
+            console.print(f"[yellow]{last_error}[/yellow]")
+        if client is not None:
+            from tradingagents.execution.telegram import TelegramError, poll_once
+
+            try:
+                offset = poll_once(client, store, policy, audit, offset, timeout=0 if once else interval)
+            except TelegramError as exc:
+                console.print(f"[yellow]{exc}[/yellow]")
+        try:
+            for line in process_pending(store, broker, config, audit, now=_time.time()):
+                console.print(line)
+                if notifier is not None:
+                    notifier.alert(line)
+        except Exception as exc:  # keep the worker alive; the next pass retries
+            console.print(f"[red]Queue pass failed:[/red] {exc}")
+        if once:
+            return
+        if client is None:
+            _time.sleep(interval)

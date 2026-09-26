@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import secrets
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from tradingagents.evidence.models import EvidenceSummary
+from tradingagents.execution.approval import ApprovalPolicy, needs_approval
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.broker.port import BrokerError, BrokerPort, BrokerUnknownResult
 from tradingagents.execution.config import ExecutionConfig
@@ -20,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 LEASE_TTL_SECONDS = 3600
 _ALREADY_SENT = {IntentState.SUBMITTING, IntentState.SUBMITTED, IntentState.UNKNOWN}
+# Decided by a human or expiry: a rerun must not re-ask or override it.
+_AWAITING = {IntentState.PENDING_APPROVAL, IntentState.APPROVED, IntentState.REJECTED,
+             IntentState.EXPIRED}
 
 
 @dataclass
@@ -51,7 +57,12 @@ def _assess(evidence_fn, intent: OrderIntent) -> EvidenceSummary | None:
 def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, broker: BrokerPort,
                store: ExecutionStore, audit: AuditLog, run_id: str,
                reference_price: Callable[[str], float],
-               evidence_fn: Callable[[str, str, str], EvidenceSummary] | None = None) -> RunOutcome:
+               evidence_fn: Callable[[str, str, str], EvidenceSummary] | None = None,
+               approval: ApprovalPolicy | None = None,
+               notify: Callable[[OrderIntent, str], None] | None = None,
+               now: Callable[[], float] = time.time) -> RunOutcome:
+    """``approval`` None sends gated intents directly (library use); the CLI
+    always passes the operator's policy, which defaults to manual."""
     if not store.acquire_lease(run_id, LEASE_TTL_SECONDS):
         return RunOutcome(None, None, "lease_held")
     try:
@@ -78,6 +89,8 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
         existing = store.find_by_client_order_id(intent.client_order_id)
         if existing is not None and existing.state in _ALREADY_SENT:
             return RunOutcome(existing, existing.state, "already_submitted")
+        if existing is not None and existing.state in _AWAITING:
+            return RunOutcome(existing, existing.state, "already_pending")
 
         audit.append("decision", {"ticker": ticker, "rating": intent.rating, "qty": intent.qty,
                                   "sizing_source": intent.sizing_source}, intent_id=intent.intent_id)
@@ -94,15 +107,47 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
                 store.insert_intent(rejected)
             return RunOutcome(rejected, IntentState.REJECTED_BY_GATE, result.reason)
 
+        gated = result.intent.model_copy(
+            update={"evidence_strength": evidence.strength if evidence else None})
+        if approval is not None:
+            required, why = needs_approval(gated, gated.evidence_strength, approval, config.limits)
+            if required:
+                return _queue(gated, why, approval, existing, store, audit, notify, now())
+
         if existing is None:
-            store.insert_intent(result.intent)
-        elif not store.reopen(result.intent, expected=existing.state):
+            store.insert_intent(gated)
+        elif not store.reopen(gated, expected=existing.state):
             # Another run moved it meanwhile; never send from a stale read.
             current = store.get_intent(intent.intent_id)
             return RunOutcome(current, current.state if current else None, "already_submitted")
-        return _submit(result.intent, broker, store, audit)
+        return _submit(gated, broker, store, audit)
     finally:
         store.release_lease(run_id)
+
+
+def _queue(intent: OrderIntent, why: str, approval: ApprovalPolicy, existing: OrderIntent | None,
+           store: ExecutionStore, audit: AuditLog, notify, now: float) -> RunOutcome:
+    """Park a gated intent for a human decision, with its expiry and button nonce."""
+    pending = intent.model_copy(update={
+        "state": IntentState.PENDING_APPROVAL, "expires_at": now + approval.expiry_minutes * 60,
+        "nonce": secrets.token_hex(4), "policy_hash": approval.hash(), "approval_reason": why,
+    })
+    if existing is None:
+        store.insert_intent(pending)
+    else:
+        # A retried rejected/failed intent: rewrite its body, then move it to pending.
+        store.replace_body(pending)
+        if not store.transition(pending.intent_id, existing.state, IntentState.PENDING_APPROVAL):
+            current = store.get_intent(pending.intent_id)
+            return RunOutcome(current, current.state if current else None, "already_pending")
+    audit.append("pending", {"reason": why, "expires_at": pending.expires_at, "qty": pending.qty,
+                             "policy_hash": pending.policy_hash}, intent_id=pending.intent_id)
+    if notify is not None:
+        try:
+            notify(pending, why)
+        except Exception as exc:  # a failed notification never loses the pending order
+            logger.warning("approval notification failed for %s: %s", pending.intent_id, exc)
+    return RunOutcome(pending, IntentState.PENDING_APPROVAL, "pending_approval")
 
 
 def _submit(intent: OrderIntent, broker: BrokerPort, store: ExecutionStore, audit: AuditLog) -> RunOutcome:

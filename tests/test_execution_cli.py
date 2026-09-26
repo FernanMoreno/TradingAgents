@@ -41,6 +41,71 @@ def test_audit_verify_on_empty_ledger(home):
 
 
 @pytest.mark.unit
+def test_policy_show_defaults_to_manual(home):
+    result = runner.invoke(exec_app, ["policy", "show"])
+    assert result.exit_code == 0 and "mode: manual" in result.output
+
+
+@pytest.mark.unit
+def test_policy_set_validates_and_persists(home):
+    assert runner.invoke(exec_app, ["policy", "set", "mode=rules", "max_auto_notional=750"]).exit_code == 0
+    shown = runner.invoke(exec_app, ["policy", "show"]).output
+    assert "mode: rules" in shown and "max_auto_notional: 750" in shown
+    assert runner.invoke(exec_app, ["policy", "set", "telegram.allowed_chat_ids=[42]"]).exit_code == 0
+    assert "- 42" in runner.invoke(exec_app, ["policy", "show"]).output
+
+
+@pytest.mark.unit
+def test_policy_set_rejects_invalid_values(home):
+    result = runner.invoke(exec_app, ["policy", "set", "mode=yolo"])
+    assert result.exit_code == 2
+    assert "mode: manual" in runner.invoke(exec_app, ["policy", "show"]).output
+
+
+def _queue_one(home):
+    from tradingagents.execution.models import IntentState, OrderIntent, OrderSide
+    store = ExecutionStore(home / "state.db")
+    store.insert_intent(OrderIntent(
+        intent_id="abc", client_order_id="ta-abc", run_id="r", ticker="AAPL", trade_date="2026-09-28",
+        side=OrderSide.BUY, qty=5, limit_price=101.0, reference_price=100.0, rating="Buy",
+        sizing_source="table", mode="paper", state=IntentState.PENDING_APPROVAL, nonce="n",
+        expires_at=2e9))
+    return store
+
+
+@pytest.mark.unit
+def test_queue_list_approve_reject(home):
+    from tradingagents.execution.models import IntentState
+    store = _queue_one(home)
+    listed = runner.invoke(exec_app, ["queue", "list"]).output
+    assert "abc" in listed and "AAPL" in listed
+    assert runner.invoke(exec_app, ["queue", "approve", "abc"]).exit_code == 0
+    assert store.get_intent("abc").state == IntentState.APPROVED
+    assert runner.invoke(exec_app, ["queue", "reject", "abc"]).exit_code == 1  # already decided
+
+
+@pytest.mark.unit
+def test_daemon_once_processes_the_queue_without_telegram(home, monkeypatch):
+    import cli.exec_commands as ec
+    from tradingagents.execution.broker.fake import FakeBroker
+    from tradingagents.execution.models import IntentState
+
+    (home / "execution.yaml").write_text(
+        "limits: {allocated_capital: 10000, max_position_pct: 10, max_concentration_pct: 25,"
+        " max_daily_loss_pct: 2, max_orders_per_day: 5, price_band_pct: 1,"
+        " max_consecutive_failures: 3}\nuniverse: [AAPL]\nsizing_mode: table\n"
+        "rating_weights: {Buy: 1.0}\n", encoding="utf-8")
+    store = _queue_one(home)
+    store.decide("abc", "approve", channel="cli", actor="me")
+    broker = FakeBroker(cash=10000.0, equity=10000.0, mode="paper")
+    monkeypatch.setattr(ec, "_broker", lambda: broker)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    result = runner.invoke(exec_app, ["daemon", "--once"])
+    assert result.exit_code == 0, result.output
+    assert store.get_intent("abc").state == IntentState.SUBMITTED
+
+
+@pytest.mark.unit
 def test_run_without_config_exits_with_code_3(home):
     result = runner.invoke(exec_app, ["run", "--tickers", "AAPL"])
     assert result.exit_code == 3

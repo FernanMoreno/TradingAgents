@@ -1,0 +1,21 @@
+# Copy to $TRADINGAGENTS_EXEC_HOME/approval_policy.yaml (default ~/.tradingagents/execution/),
+# or edit it with `tradingagents exec policy set key=value`. Changes apply to the next
+# order without restarting. No file = manual: every order waits for a human.
+
+# manual: every order waits. auto: none waits (paper). rules: the checks below decide.
+# Live orders always wait for a human, whatever the mode.
+mode: manual
+
+# rules mode: an order waits if any of these holds.
+max_auto_notional: 1000        # order value above this (USD)
+max_auto_pct: 5                # order value above this % of allocated capital
+require_on_weak_evidence: true # buys whose news evidence is not strong
+
+# Pending orders expire after this: executed in paper, cancelled in live.
+expiry_minutes: 60
+
+# Telegram approval buttons count only from these chats AND users (both required).
+# Find your ids by messaging your bot and reading https://api.telegram.org/bot<TOKEN>/getUpdates
+telegram:
+  allowed_chat_ids: []
+  allowed_user_ids: []

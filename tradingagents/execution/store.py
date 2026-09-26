@@ -39,6 +39,17 @@ CREATE TABLE IF NOT EXISTS failures (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     consecutive INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS approvals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    intent_id TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    at REAL NOT NULL,
+    -- One decision per queuing: re-queuing issues a new nonce.
+    UNIQUE (intent_id, nonce)
+);
 CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     at REAL NOT NULL,
@@ -132,9 +143,56 @@ class ExecutionStore:
             )
             return cur.rowcount == 1
 
+    def list_by_state(self, state: IntentState) -> list[OrderIntent]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT state, body FROM intents WHERE state = ? ORDER BY rowid",
+                                (state.value,)).fetchall()
+        return [self._row_to_intent(r) for r in rows]
+
+    def replace_body(self, intent: OrderIntent) -> None:
+        """Rewrite an intent's stored fields, keeping its current state."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT state FROM intents WHERE intent_id = ?", (intent.intent_id,)).fetchone()
+            body = intent.model_copy(update={"state": IntentState(row["state"])})
+            conn.execute("UPDATE intents SET body = ? WHERE intent_id = ?",
+                         (body.model_dump_json(), intent.intent_id))
+
+    def decide(self, intent_id: str, decision: str, channel: str, actor: str,
+               nonce: str | None = None) -> tuple[bool, str]:
+        """Approve or reject a pending intent exactly once; returns (done, reason).
+
+        ``nonce`` is checked when given (Telegram buttons carry it). The first
+        decision wins across channels and processes.
+        """
+        if decision not in ("approve", "reject"):
+            return False, "bad_decision"
+        new = IntentState.APPROVED if decision == "approve" else IntentState.REJECTED
+        with self.connect() as conn:
+            row = conn.execute("SELECT state, body FROM intents WHERE intent_id = ?", (intent_id,)).fetchone()
+            if row is None:
+                return False, "unknown_intent"
+            if row["state"] != IntentState.PENDING_APPROVAL.value:
+                return False, "not_pending"
+            intent = OrderIntent.model_validate_json(row["body"])
+            if nonce is not None and nonce != intent.nonce:
+                return False, "bad_nonce"
+            try:
+                conn.execute("INSERT INTO approvals (intent_id, nonce, decision, channel, actor, at) "
+                             "VALUES (?, ?, ?, ?, ?, ?)",
+                             (intent_id, intent.nonce or "", decision, channel, actor, time.time()))
+            except sqlite3.IntegrityError:
+                return False, "already_decided"
+            body = intent.model_copy(update={"state": new})
+            cur = conn.execute("UPDATE intents SET state = ?, body = ? WHERE intent_id = ? AND state = ?",
+                               (new.value, body.model_dump_json(), intent_id,
+                                IntentState.PENDING_APPROVAL.value))
+            if cur.rowcount != 1:
+                raise sqlite3.IntegrityError("pending intent changed during decision")
+        return True, decision + "d" if decision == "approve" else "rejected"
+
     def reopen(self, intent: OrderIntent, expected: IntentState) -> bool:
         """Put a rejected or failed intent back to PROPOSED with its re-gated body."""
-        if expected not in (IntentState.REJECTED_BY_GATE, IntentState.FAILED):
+        if expected not in (IntentState.REJECTED_BY_GATE, IntentState.FAILED, IntentState.APPROVED):
             return False
         body = intent.model_copy(update={"state": IntentState.PROPOSED, "reason": None})
         with self.connect() as conn:
