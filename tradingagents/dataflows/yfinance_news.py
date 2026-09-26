@@ -82,6 +82,29 @@ def fetch_news_items(ticker: str, start_date: str, end_date: str) -> list:
     return items
 
 
+def fetch_global_news_items(curr_date: str, look_back_days: int | None = None,
+                            limit: int | None = None) -> list:
+    """Window-filtered macro articles as ``NewsItem`` objects (same searches as the text path)."""
+    from tradingagents.evidence.models import NewsItem
+
+    config = get_config()
+    look_back_days = look_back_days if look_back_days is not None else config["global_news_lookback_days"]
+    limit = limit if limit is not None else config["global_news_article_limit"]
+    curr_dt = datetime.strptime(curr_date, "%Y-%m-%d")
+    start_dt = curr_dt - relativedelta(days=look_back_days)
+    items, seen = [], set()
+    for query in config["global_news_queries"]:
+        search = yf_retry(lambda q=query: yf.Search(query=q, news_count=limit, enable_fuzzy_query=True))
+        for article in search.news or []:
+            data = _extract_article_data(article)
+            if in_window(data["pub_date"], start_dt, curr_dt) and data["title"] not in seen:
+                seen.add(data["title"])
+                items.append(NewsItem(**data))
+        if len(items) >= limit:
+            break
+    return items[:limit]
+
+
 def get_news_yfinance(
     ticker: str,
     start_date: str,

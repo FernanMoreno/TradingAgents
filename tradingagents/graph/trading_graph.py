@@ -33,6 +33,7 @@ from tradingagents.agents.utils.memory import TradingMemoryLog
 from tradingagents.dataflows.config import run_config, set_config
 from tradingagents.dataflows.utils import get_current_date, safe_ticker_component
 from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.evidence.context import quarantine_scope
 from tradingagents.llm_clients import create_llm_client
 from tradingagents.llm_clients.opencode_go_models import (
     is_opencode_go_quick_model_compatible,
@@ -495,12 +496,20 @@ class TradingAgentsGraph:
         trade_date = _validate_trade_date(trade_date)
         self.ticker = company_name
 
-        with run_config(self.config), \
+        with run_config(self.config), quarantine_scope(self._quarantine_extractor()), \
                 self.checkpoint_scope(company_name, trade_date, asset_type, portfolio) as thread_id_value:
             return self._run_graph(
                 company_name, trade_date, asset_type=asset_type,
                 checkpoint_thread_id=thread_id_value, portfolio=portfolio,
             )
+
+    def _quarantine_extractor(self):
+        """The news quarantine for this graph, or None when evidence_quarantine is off."""
+        if not self.config.get("evidence_quarantine"):
+            return None
+        from tradingagents.evidence.quarantine import QuarantineExtractor
+
+        return QuarantineExtractor(self.quick_thinking_llm)
 
     def begin_checkpoint(self, company_name, trade_date, asset_type: str = "stock", portfolio=None) -> str | None:
         """Recompile the graph with a per-ticker checkpointer and return the
