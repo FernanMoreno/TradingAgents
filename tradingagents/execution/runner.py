@@ -60,7 +60,7 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
                evidence_fn: Callable[[str, str, str], EvidenceSummary] | None = None,
                approval: ApprovalPolicy | None = None,
                notify: Callable[[OrderIntent, str], None] | None = None,
-               now: Callable[[], float] = time.time) -> RunOutcome:
+               now: Callable[[], float] = time.time, live_enabled: bool = False) -> RunOutcome:
     """``approval`` None sends gated intents directly (library use); the CLI
     always passes the operator's policy, which defaults to manual."""
     if not store.acquire_lease(run_id, LEASE_TTL_SECONDS):
@@ -97,7 +97,8 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
         evidence = _assess(evidence_fn, intent) if config.evidence.enabled else None
         if evidence is not None:
             audit.append("evidence", evidence.model_dump(), intent_id=intent.intent_id)
-        result = evaluate(intent, snapshot, config, store, evidence=evidence)
+        result = evaluate(intent, snapshot, config, store, evidence=evidence,
+                          live_enabled=live_enabled)
         audit.append("gate", {"ok": result.ok, "reason": result.reason, "qty": result.intent.qty},
                      intent_id=intent.intent_id)
         if not result.ok:

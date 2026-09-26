@@ -19,7 +19,7 @@ _RETRY_LATER = {"market_closed"}
 
 
 def process_pending(store: ExecutionStore, broker: BrokerPort, config: ExecutionConfig,
-                    audit: AuditLog, now: float) -> list[str]:
+                    audit: AuditLog, now: float, live_enabled: bool = False) -> list[str]:
     """One pass over the queue; returns a line per action for logs."""
     actions = []
     for intent in store.list_by_state(IntentState.PENDING_APPROVAL):
@@ -41,7 +41,8 @@ def process_pending(store: ExecutionStore, broker: BrokerPort, config: Execution
         return actions
     snapshot = broker.snapshot()
     for intent in approved:
-        result = evaluate(intent, snapshot, config, store, apply_evidence=False)
+        result = evaluate(intent, snapshot, config, store, apply_evidence=False,
+                          live_enabled=live_enabled)
         if not result.ok:
             if result.reason in _RETRY_LATER:
                 continue

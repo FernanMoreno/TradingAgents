@@ -57,6 +57,9 @@ class ExecutionConfig(BaseModel):
     sizing_mode: Literal["table", "llm_clipped"]
     rating_weights: dict[RatingKey, float]
     evidence: EvidencePolicy = Field(default_factory=EvidencePolicy)
+    # First of two independent switches for real money; the other is the
+    # TRADINGAGENTS_LIVE_CONFIRM phrase checked by the CLI at start-up.
+    allow_live: bool = False
 
     @field_validator("universe")
     @classmethod
