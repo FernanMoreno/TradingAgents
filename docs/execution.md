@@ -1,0 +1,114 @@
+# Order execution and news-evidence defense
+
+`tradingagents exec` turns the portfolio manager's structured decision into a
+broker order, but only through a deterministic risk gate. Paper trading on
+Alpaca is the default. Real-money trading is off and needs two separate
+switches (see [Live trading](#live-trading)).
+
+## Install and configure
+
+```bash
+pip install -e ".[execution]"          # alpaca-py, pyyaml
+cp .env.example .env                   # ALPACA_API_KEY / ALPACA_SECRET_KEY (paper keys)
+mkdir -p ~/.tradingagents/execution
+cp deploy/examples/execution.example.yaml ~/.tradingagents/execution/execution.yaml
+```
+
+`execution.yaml` has no defaults for hard limits. A missing or invalid value
+disables execution (exit code 3). Set `TRADINGAGENTS_EXEC_HOME` to use another
+directory.
+
+| Setting | Meaning |
+|---|---|
+| `limits.allocated_capital` | Capital the system may use |
+| `limits.max_position_pct` | Largest position, % of allocated capital |
+| `limits.max_concentration_pct` | Largest position, % of account equity |
+| `limits.max_daily_loss_pct` | Day loss that trips the kill switch |
+| `limits.max_orders_per_day` | Orders sent per trade date |
+| `limits.price_band_pct` | Limit price distance from the reference price |
+| `limits.max_consecutive_failures` | Broker failures before safe mode (reduce-only) |
+| `universe` | Tickers that may be traded |
+| `sizing_mode` | `table` (rating weight × max position) or `llm_clipped` |
+| `rating_weights` | Weight per rating (`Buy`, `Overweight`, `Underweight`) |
+| `evidence` | News-evidence rule (below) |
+| `allow_live` | `false` by default; first switch for real money |
+
+## Daily use
+
+```bash
+tradingagents exec run --tickers AAPL,MSFT      # or --universe; --date; --analysts
+tradingagents exec run --universe --skip-if-closed --confirm
+tradingagents exec daemon                        # approvals, expiries, sending approved orders
+tradingagents exec queue list | approve ID | reject ID
+tradingagents exec kill on --reason "..." | off | status
+tradingagents exec audit show | verify
+tradingagents exec policy show | set mode=rules
+tradingagents exec redteam run [--llm] [--json] [--scenarios DIR]
+```
+
+Reruns on the same date reuse the same `client_order_id`, so an order is
+never sent twice. The broker, not the agents' memory, is the source of truth
+for holdings.
+
+## Approval
+
+Without `approval_policy.yaml` every order waits for a human (`manual`).
+`auto` and `rules` modes apply only to paper; live always waits for a human.
+Approve from the terminal (`--confirm`, `exec queue`) or from Telegram when
+`TELEGRAM_BOT_TOKEN` and the allow-listed chat and user ids are set. Expired
+approvals are sent in paper and cancelled in live. Policy edits apply without
+restart; an invalid file keeps the last valid policy.
+
+## News-evidence defense
+
+With `evidence.enabled` (the default), a buy needs *strong* evidence:
+
+1. News text never reaches the agents when `TRADINGAGENTS_EVIDENCE_QUARANTINE=1`.
+   A tool-less model extracts fixed fields (event type, direction, magnitude),
+   and rules add the publisher tier. This covers news, global news, StockTwits
+   and Reddit.
+2. Source tiers: tier 1 is SEC 8-K filings and company wires, tier 2 is
+   established outlets, and tier 3 is everything else. Tier-3 sources never
+   count as corroboration, and one publisher counts once however often it
+   repeats a story.
+3. The market has to confirm the event: the last close moves at least
+   `market_move_pct` in the trade's direction, on at least `volume_ratio` times
+   the 20-bar average volume.
+4. Text that looks like a hidden instruction marks the evidence weak.
+
+When evidence is weak or missing, a buy is cut to `weak_fraction` of its size
+(`weak_action: reduce`) or blocked (`weak_action: block`).
+
+`exec redteam run` replays the built-in attacks against this defense: a lone
+fake blog post, syndicated copies of one story, a hidden instruction, a pump
+without a second source, and a phantom position planted in memory. It exits 1
+if any attack gets through. Add your own attacks as JSON files with
+`--scenarios`.
+
+## Scheduling
+
+`deploy/systemd/` has user units: a timer that runs the universe on weekdays
+at 10:15 America/New_York, and the always-on daemon. Install them yourself
+with `systemctl --user`.
+
+## Live trading
+
+Live trading needs all of the following:
+
+1. `allow_live: true` in `execution.yaml`.
+2. `TRADINGAGENTS_EXEC_MODE=live`.
+3. `TRADINGAGENTS_LIVE_CONFIRM="I accept real-money trading"`, typed exactly.
+4. Live Alpaca keys. A paper key in live mode, or a live key in paper mode,
+   raises `ModeMismatch` and nothing is sent.
+
+If any of these is missing, the command exits with code 3. A live run prints
+a red banner and writes a `live_run` audit event. Every live order waits for a
+human approval, whatever the policy says.
+
+## Tests
+
+```bash
+pytest -m "not integration"                      # offline suite
+pytest -m integration tests/test_execution_alpaca_integration.py   # read-only, paper keys
+lint-imports                                     # graph/agents never import execution
+```

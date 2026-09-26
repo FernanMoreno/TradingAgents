@@ -46,10 +46,29 @@ from tradingagents.agents.utils.structured import (
 )
 from tradingagents.dataflows.reddit import fetch_reddit_posts
 from tradingagents.dataflows.stocktwits import fetch_stocktwits_messages
+from tradingagents.evidence.context import active_extractor
+from tradingagents.evidence.models import NewsItem
+from tradingagents.evidence.render import render_events
 
 
 def _seven_days_back(trade_date: str) -> str:
     return (datetime.strptime(trade_date, "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
+
+
+def social_block(ticker: str, source: str, raw: str) -> str:
+    """Social posts as the model sees them.
+
+    Under evidence quarantine each post line becomes an untrusted item and only
+    extracted fields reach the prompt; publisher-less posts rank as tier 3.
+    Placeholders (``<...>``) are our own messages and pass through unchanged.
+    """
+    extractor = active_extractor()
+    if extractor is None or not raw or raw.lstrip().startswith("<"):
+        return raw
+    items = [NewsItem(title=line.strip()[:300], publisher=source)
+             for line in raw.splitlines() if line.strip()]
+    events, failed = extractor.extract(ticker, items)
+    return render_events(f"{ticker} {source}", events, failed)
 
 
 def create_sentiment_analyst(llm):
@@ -74,10 +93,12 @@ def create_sentiment_analyst(llm):
         news_block = get_news.func(ticker, start_date, end_date)
         # Pass the analysis window so a historical run trims social posts to it
         # instead of leaking today's chatter into a backtest (#1220).
-        stocktwits_block = fetch_stocktwits_messages(
+        stocktwits_block = social_block(ticker, "StockTwits", fetch_stocktwits_messages(
             ticker, limit=30, start_date=start_date, end_date=end_date
+        ))
+        reddit_block = social_block(
+            ticker, "Reddit", fetch_reddit_posts(ticker, start_date=start_date, end_date=end_date)
         )
-        reddit_block = fetch_reddit_posts(ticker, start_date=start_date, end_date=end_date)
 
         system_message = _build_system_message(
             ticker=ticker,

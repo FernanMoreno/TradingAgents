@@ -28,8 +28,11 @@ def _reject(intent: OrderIntent, reason: str) -> GateResult:
 
 def evaluate(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionConfig,
              store: ExecutionStore, evidence: EvidenceSummary | None = None,
-             apply_evidence: bool = True) -> GateResult:
+             apply_evidence: bool = True, live_enabled: bool = False) -> GateResult:
     """``evidence`` of None means it was not assessed, which counts as ``none``.
+
+    A live account passes only when the caller confirmed live mode
+    (``live_enabled``) and the config allows it; a paper account always may.
 
     ``apply_evidence=False`` re-checks an already-sized intent (after human
     approval) without cutting it a second time for weak evidence.
@@ -42,7 +45,7 @@ def evaluate(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionCon
     if snapshot.day_pl <= -limits.allocated_capital * limits.max_daily_loss_pct / 100:
         store.activate_kill_switch("daily loss limit reached", activated_by="daily_loss")
         return _reject(intent, "max_daily_loss")
-    if snapshot.account_mode != "paper":
+    if snapshot.account_mode != "paper" and not (live_enabled and config.allow_live):
         return _reject(intent, "live_not_enabled")
     if not reducing and store.consecutive_failures() >= limits.max_consecutive_failures:
         return _reject(intent, "safe_mode")

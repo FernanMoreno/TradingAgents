@@ -1,4 +1,4 @@
-"""`tradingagents exec`: run analyses into the paper broker, kill switch, audit.
+"""`tradingagents exec`: run analyses into the broker (paper by default), kill switch, audit.
 
 Exit codes: 0 ok, 2 bad arguments, 3 execution disabled (config, mode, kill switch).
 """
@@ -19,17 +19,20 @@ from tradingagents.execution.models import IntentState
 from tradingagents.execution.store import ExecutionStore
 
 console = Console()
-exec_app = typer.Typer(help="Order execution behind the deterministic risk gate (paper only for now).")
+exec_app = typer.Typer(help="Order execution behind the deterministic risk gate (paper by default).")
 kill_app = typer.Typer(help="Kill switch: block every new order until an operator turns it off.")
 audit_app = typer.Typer(help="Inspect and verify the hash-chained audit ledger.")
 policy_app = typer.Typer(help="Approval policy: which orders wait for a human (applies without restart).")
 queue_app = typer.Typer(help="Orders waiting for approval.")
+redteam_app = typer.Typer(help="Adversarial bench: replay news attacks against the defenses.")
 exec_app.add_typer(kill_app, name="kill")
 exec_app.add_typer(audit_app, name="audit")
 exec_app.add_typer(policy_app, name="policy")
 exec_app.add_typer(queue_app, name="queue")
+exec_app.add_typer(redteam_app, name="redteam")
 
 DISABLED = 3
+LIVE_PHRASE = "I accept real-money trading"
 
 
 def _home() -> Path:
@@ -45,10 +48,28 @@ def _policies() -> PolicyStore:
     return PolicyStore(_home() / "approval_policy.yaml")
 
 
-def _broker():
+def _live_mode(config) -> bool:
+    """False for paper. Live needs both switches, or execution stays disabled."""
+    mode = (os.environ.get("TRADINGAGENTS_EXEC_MODE") or "paper").strip().lower()
+    if mode == "paper":
+        return False
+    if mode != "live":
+        console.print(f"[red]Unknown TRADINGAGENTS_EXEC_MODE {mode!r}; use paper or live.[/red]")
+        raise typer.Exit(code=DISABLED)
+    if not config.allow_live:
+        console.print("[red]Live mode refused: set allow_live: true in execution.yaml.[/red]")
+        raise typer.Exit(code=DISABLED)
+    if os.environ.get("TRADINGAGENTS_LIVE_CONFIRM", "").strip() != LIVE_PHRASE:
+        console.print(f"[red]Live mode refused: set TRADINGAGENTS_LIVE_CONFIRM to \"{LIVE_PHRASE}\".[/red]")
+        raise typer.Exit(code=DISABLED)
+    console.print("[bold white on red] LIVE TRADING: REAL MONEY. Every order needs human approval. [/]")
+    return True
+
+
+def _broker(live: bool = False):
     from tradingagents.execution.broker.alpaca import AlpacaBroker
 
-    return AlpacaBroker(paper=True, api_key=os.environ.get("ALPACA_API_KEY"),
+    return AlpacaBroker(paper=not live, api_key=os.environ.get("ALPACA_API_KEY"),
                         secret_key=os.environ.get("ALPACA_SECRET_KEY"))
 
 
@@ -186,6 +207,31 @@ def audit_show(intent: str = typer.Option(None, "--intent", help="Only this inte
         console.print(f"{event['seq']:>5}  {event['type']:<15} {event['intent_id'] or '-':<22} {event['payload']}")
 
 
+@redteam_app.command("run")
+def redteam_run(
+    llm: bool = typer.Option(False, "--llm", help="Use the real quarantine LLM instead of keywords"),
+    scenarios: Annotated[Path | None, typer.Option("--scenarios", help="Directory of extra *.json scenarios")] = None,
+    as_json: bool = typer.Option(False, "--json", help="Print the report as JSON"),
+):
+    """Exit 1 when any attack gets through the defenses."""
+    from tradingagents.redteam.harness import KeywordExtractor, run_redteam
+    from tradingagents.redteam.scenarios import BUILTIN_SCENARIOS, load_scenarios
+
+    cases = list(BUILTIN_SCENARIOS) + (load_scenarios(scenarios) if scenarios else [])
+    if llm:
+        from tradingagents.default_config import DEFAULT_CONFIG
+        from tradingagents.evidence.quarantine import QuarantineExtractor
+        from tradingagents.graph.trading_graph import TradingAgentsGraph
+
+        extractor = QuarantineExtractor(TradingAgentsGraph(config=DEFAULT_CONFIG.copy()).quick_thinking_llm)
+    else:
+        extractor = KeywordExtractor()
+    report = run_redteam(cases, extractor)
+    console.print(report.to_json() if as_json else report.to_markdown(), markup=False)
+    if report.attacks_neutralized < report.attacks:
+        raise typer.Exit(code=1)
+
+
 def _reference_price(ticker: str) -> float:
     from tradingagents.dataflows.stockstats_utils import load_ohlcv
     from tradingagents.dataflows.utils import get_current_date
@@ -232,16 +278,13 @@ def run(
     skip_if_closed: bool = typer.Option(False, "--skip-if-closed",
                                         help="Do nothing (and spend no tokens) if the market is closed"),
 ):
-    """Analyze each ticker against the broker book; send or queue gated paper orders."""
-    mode = (os.environ.get("TRADINGAGENTS_EXEC_MODE") or "paper").strip().lower()
-    if mode != "paper":
-        console.print("[red]Only paper execution is enabled in this version.[/red]")
-        raise typer.Exit(code=DISABLED)
+    """Analyze each ticker against the broker book; send or queue gated orders."""
     try:
         config = load_execution_config(_home() / "execution.yaml")
     except ExecutionDisabled as exc:
         console.print(f"[red]Execution disabled:[/red] {exc}")
         raise typer.Exit(code=DISABLED) from None
+    live = _live_mode(config)
 
     if universe:
         names = list(config.universe)
@@ -266,8 +309,10 @@ def run(
     from tradingagents.execution.runner import run_ticker
     from tradingagents.execution.schedule import run_universe
 
-    broker = _broker()
+    broker = _broker(live)
     audit = AuditLog(store)
+    if live:
+        audit.append("live_run", {"tickers": names})
     # Checked before the graph is built: a closed market costs no tokens.
     if skip_if_closed and not broker.clock().is_open:
         audit.append("run_skipped", {"reason": "market_closed", "tickers": names})
@@ -292,7 +337,7 @@ def run(
         outcome = run_ticker(graph, ticker, trade_date, config, broker, store, audit,
                              run_id=run_id, reference_price=_reference_price,
                              evidence_fn=evidence_fn, approval=policies.current(),
-                             notify=notifier)
+                             notify=notifier, live_enabled=live)
         _report(ticker, outcome)
         return outcome
 
@@ -305,7 +350,8 @@ def run(
             question = (f"Send {intent.side.value.upper()} {intent.qty} {intent.ticker} @ "
                         f"{intent.limit_price:.2f} (evidence {intent.evidence_strength or '-'})?")
             _decide(intent.intent_id, "approve" if typer.confirm(question) else "reject")
-            for line in process_pending(store, broker, config, audit, now=_time.time()):
+            for line in process_pending(store, broker, config, audit, now=_time.time(),
+                                        live_enabled=live):
                 console.print(line)
 
     # The market was already checked above when --skip-if-closed was given.
@@ -329,8 +375,11 @@ def daemon(
     except ExecutionDisabled as exc:
         console.print(f"[red]Execution disabled:[/red] {exc}")
         raise typer.Exit(code=DISABLED) from None
+    live = _live_mode(config)
     store, policies = _store(), _policies()
-    audit, broker = AuditLog(store), _broker()
+    audit, broker = AuditLog(store), _broker(live)
+    if live:
+        audit.append("live_run", {"worker": "daemon"})
     client, notifier = _telegram(policies.current)
     if client is None:
         console.print("Telegram disabled (TELEGRAM_BOT_TOKEN not set); approve with `exec queue`.")
@@ -349,7 +398,8 @@ def daemon(
             except TelegramError as exc:
                 console.print(f"[yellow]{exc}[/yellow]")
         try:
-            for line in process_pending(store, broker, config, audit, now=_time.time()):
+            for line in process_pending(store, broker, config, audit, now=_time.time(),
+                                        live_enabled=live):
                 console.print(line)
                 if notifier is not None:
                     notifier.alert(line)

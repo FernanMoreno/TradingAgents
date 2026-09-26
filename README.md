@@ -263,6 +263,12 @@ An interface will appear showing results as they load, letting you track the age
   <img src="assets/cli/cli_transaction.png" width="100%" style="display: inline-block; margin: 0 2%;">
 </p>
 
+## Order Execution (paper by default)
+
+`tradingagents exec` sends gated orders to Alpaca, with human approval, a kill
+switch, an audit ledger and a news-evidence defense against fake news. See
+[docs/execution.md](docs/execution.md).
+
 ## TradingAgents Package
 
 ### Implementation Details

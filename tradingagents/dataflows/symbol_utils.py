@@ -69,6 +69,9 @@ _ALIASES = {
     "GER40": "^GDAXI", "GER30": "^GDAXI", "DE40": "^GDAXI",
     "UK100": "^FTSE", "JP225": "^N225", "JPN225": "^N225",
     "FRA40": "^FCHI", "EU50": "^STOXX50E", "HK50": "^HSI",
+    # US share classes: brokers write BRK.B, Yahoo writes BRK-B. Listed
+    # explicitly because a dot suffix is also an exchange code (BP.L).
+    "BRK.A": "BRK-A", "BRK.B": "BRK-B", "BF.A": "BF-A", "BF.B": "BF-B",
 }
 
 # Yahoo symbols may contain letters, digits, and these structural characters.

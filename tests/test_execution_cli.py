@@ -98,7 +98,7 @@ def test_daemon_once_processes_the_queue_without_telegram(home, monkeypatch):
     store = _queue_one(home)
     store.decide("abc", "approve", channel="cli", actor="me")
     broker = FakeBroker(cash=10000.0, equity=10000.0, mode="paper")
-    monkeypatch.setattr(ec, "_broker", lambda: broker)
+    monkeypatch.setattr(ec, "_broker", lambda live=False: broker)
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     result = runner.invoke(exec_app, ["daemon", "--once"])
     assert result.exit_code == 0, result.output
@@ -126,7 +126,7 @@ def test_skip_if_closed_exits_before_building_the_graph(home, monkeypatch):
     from tradingagents.execution.broker.fake import FakeBroker
 
     (home / "execution.yaml").write_text(_EXEC_YAML, encoding="utf-8")
-    monkeypatch.setattr(ec, "_broker", lambda: FakeBroker(cash=1.0, equity=1.0, market_open=False))
+    monkeypatch.setattr(ec, "_broker", lambda live=False: FakeBroker(cash=1.0, equity=1.0, market_open=False))
 
     def no_graph(*a, **k):
         raise AssertionError("graph must not be built when the market is closed")
@@ -144,8 +144,8 @@ def test_run_without_config_exits_with_code_3(home):
 
 
 @pytest.mark.unit
-def test_run_refuses_live_mode(home, monkeypatch):
-    (home / "execution.yaml").write_text("x: 1\n", encoding="utf-8")
-    monkeypatch.setenv("TRADINGAGENTS_EXEC_MODE", "live")
+def test_run_refuses_an_unknown_mode(home, monkeypatch):
+    (home / "execution.yaml").write_text(_EXEC_YAML, encoding="utf-8")
+    monkeypatch.setenv("TRADINGAGENTS_EXEC_MODE", "real")
     result = runner.invoke(exec_app, ["run", "--tickers", "AAPL"])
-    assert result.exit_code == 3 and "paper" in result.output
+    assert result.exit_code == 3 and "paper or live" in result.output
