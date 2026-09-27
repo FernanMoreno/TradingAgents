@@ -22,6 +22,7 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_LLM_MAX_CONCURRENCY":  "llm_max_concurrency",
     "TRADINGAGENTS_LLM_TIMEOUT":          "llm_timeout",
     "TRADINGAGENTS_PARALLEL_ANALYSTS":    "parallel_analysts",
+    "TRADINGAGENTS_DEBATE_MODE":          "debate_mode",
     "TRADINGAGENTS_RESEARCH_MANAGER_LLM": "research_manager_llm",
     "TRADINGAGENTS_PORTFOLIO_MANAGER_LLM": "portfolio_manager_llm",
     "TRADINGAGENTS_RESOLVE_PENDING_ON_RUN": "resolve_pending_on_run",
@@ -126,6 +127,10 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # interactive CLI, whose live view follows the sequential order; `exec run`
     # turns it on unless TRADINGAGENTS_PARALLEL_ANALYSTS is set.
     "parallel_analysts": False,
+    # "sequential" (each debater answers the previous) or "parallel_first"
+    # (the first round of each debate speaks at once, the managers judge;
+    # see docs/investigacion-estructura-debate.md in TAI). Compare in paper.
+    "debate_mode": "sequential",
     # Optional per-node models; None uses deep_think_llm for these managers.
     "research_manager_llm": None,
     "portfolio_manager_llm": None,
