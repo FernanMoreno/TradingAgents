@@ -9,7 +9,7 @@ from dateutil.relativedelta import relativedelta
 from .config import get_config
 from .date_window import coverage_gap, in_window
 from .errors import NoMarketDataError
-from .stockstats_utils import yf_retry
+from .stockstats_utils import run_memo, yf_retry
 from .symbol_utils import normalize_symbol
 
 
@@ -61,6 +61,18 @@ def _extract_article_data(article: dict) -> dict:
         }
 
 
+def _raw_ticker_news(canonical: str, limit: int) -> list:
+    """Yahoo's latest ``limit`` articles for ``canonical``, fetched once per run.
+
+    Every caller asks Yahoo the same question (no window), so one answer serves
+    the analysts and the evidence check; each applies its own window after.
+    """
+    def fetch():
+        return yf_retry(lambda: yf.Ticker(canonical).get_news(count=limit)) or []
+
+    return list(run_memo(("yahoo_news", canonical, limit), fetch)[0])
+
+
 def fetch_news_items(ticker: str, start_date: str, end_date: str) -> list:
     """Window-filtered articles for ``ticker`` as structured ``NewsItem`` objects.
 
@@ -69,9 +81,7 @@ def fetch_news_items(ticker: str, start_date: str, end_date: str) -> list:
     """
     from tradingagents.evidence.models import NewsItem
 
-    article_limit = get_config()["news_article_limit"]
-    stock = yf.Ticker(normalize_symbol(ticker))
-    news = yf_retry(lambda: stock.get_news(count=article_limit)) or []
+    news = _raw_ticker_news(normalize_symbol(ticker), get_config()["news_article_limit"])
     start_dt = datetime.strptime(start_date, "%Y-%m-%d")
     end_dt = datetime.strptime(end_date, "%Y-%m-%d")
     items = []
@@ -128,8 +138,7 @@ def get_news_yfinance(
     canonical = normalize_symbol(ticker)
     resolved = "" if canonical == ticker else f" (resolved to {canonical})"
     try:
-        stock = yf.Ticker(canonical)
-        news = yf_retry(lambda: stock.get_news(count=article_limit)) or []
+        news = _raw_ticker_news(canonical, article_limit)
 
         # Parse date range for filtering
         start_dt = datetime.strptime(start_date, "%Y-%m-%d")

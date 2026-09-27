@@ -55,8 +55,15 @@ def _render(items: list[NewsItem]) -> str:
     return "\n\n".join(blocks)
 
 
+class _ExtractionFailed(Exception):
+    """Internal: keeps a failed extraction out of the run memo."""
+
+
 class QuarantineExtractor:
     def __init__(self, llm: Any):
+        # Extractors built on the same model share results within a run.
+        self._model_key = (type(llm).__name__, getattr(llm, "model_name", None)
+                           or getattr(llm, "model", None) or id(llm))
         try:
             self._structured = llm.with_structured_output(ExtractionBatch)
         except (NotImplementedError, AttributeError) as exc:
@@ -64,7 +71,29 @@ class QuarantineExtractor:
             self._structured = None
 
     def extract(self, ticker: str, items: list[NewsItem]) -> tuple[list[ExtractedEvent], bool]:
-        """(events, failed). ``failed`` is True when the model could not be used."""
+        """(events, failed). ``failed`` is True when the model could not be used.
+
+        Within a run the same articles are extracted once, even by separate
+        extractors on the same model (the graph's quarantine and the evidence
+        check); a failed extraction is not reused.
+        """
+        from tradingagents.dataflows.stockstats_utils import run_memo
+
+        key = ("extract", self._model_key, ticker,
+               tuple((i.title, i.summary, i.publisher, i.link) for i in items))
+
+        def compute():
+            events, failed = self._extract(ticker, items)
+            if failed:
+                raise _ExtractionFailed
+            return events
+
+        try:
+            return list(run_memo(key, compute)[0]), False
+        except _ExtractionFailed:
+            return [], True
+
+    def _extract(self, ticker: str, items: list[NewsItem]) -> tuple[list[ExtractedEvent], bool]:
         if not items:
             return [], False
         if self._structured is None:

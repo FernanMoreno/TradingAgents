@@ -224,19 +224,34 @@ def ohlcv_scope():
         _memo.reset(token)
 
 
-def run_memo(key, compute):
-    """``(value, lock)`` for ``key`` in the current ``ohlcv_scope``, computed once.
+class _Entry:
+    __slots__ = ("lock", "value", "done")
 
-    Unlike ``load_ohlcv`` the value is shared, not copied; callers that mutate
-    it hold the returned lock. Outside a scope it is computed every time.
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.value = None
+        self.done = False
+
+
+def run_memo(key, compute):
+    """``(value, lock)`` for ``key`` in the current run scope, computed once.
+
+    The run scope is the one ``ohlcv_scope`` opens for a ticker's analysis;
+    news, filings and extractions share it with prices. The value is shared,
+    not copied: callers that mutate it hold the returned lock. Each key has its
+    own lock, so a slow fetch never blocks other keys, and a failure is not
+    kept (the next caller retries). Outside a scope it is computed every time.
     """
     memo = _memo.get()
     if memo is None:
         return compute(), threading.Lock()
     with _memo_lock:
-        if key not in memo:
-            memo[key] = (compute(), threading.Lock())
-        return memo[key]
+        entry = memo.setdefault(("run_memo", key), _Entry())
+    with entry.lock:
+        if not entry.done:
+            entry.value = compute()
+            entry.done = True
+    return entry.value, entry.lock
 
 
 def load_ohlcv(symbol: str, curr_date: str, fill_gaps: bool = True) -> pd.DataFrame:
