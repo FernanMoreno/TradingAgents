@@ -6,7 +6,7 @@ import pandas as pd
 import yfinance as yf
 from dateutil.relativedelta import relativedelta
 
-from .daily_cache import daily_frame, daily_json
+from .daily_cache import cached_frame, cached_json
 from .date_window import withhold_live_profile
 from .errors import VendorError, VendorRateLimitError
 from .stockstats_utils import (
@@ -293,9 +293,9 @@ def get_fundamentals(
 
     try:
         # A stub dict (one key) is what Yahoo returns for unknown symbols: not cached.
-        info = daily_json("yf_info", (canonical,),
-                          lambda: yf_retry(lambda: yf.Ticker(canonical).info),
-                          keep=lambda value: bool(value) and len(value) > 1)
+        info = cached_json("yf_info", (canonical,),
+                           lambda: yf_retry(lambda: yf.Ticker(canonical).info), ttl=PROFILE_TTL,
+                           keep=lambda value: bool(value) and len(value) > 1)
 
         if not info:
             raise_for_empty(ticker, canonical, "fundamentals")
@@ -351,11 +351,20 @@ def get_fundamentals(
         raise NoMarketDataError(ticker, canonical, f"fundamentals unavailable: {e}") from e
 
 
+# How long each cached fundamentals answer stays true (spec 016). The profile
+# carries price-driven fields (market cap, P/E, 52-week range, moving averages),
+# so it expires like the intraday price cache; insider filings arrive through
+# the day; statements change once a quarter.
+PROFILE_TTL = 15 * 60
+INSIDERS_TTL = 60 * 60
+STATEMENTS_TTL = 24 * 60 * 60
+
+
 def _daily_statement(canonical: str, attr: str) -> pd.DataFrame:
-    """A financial statement once per day; period-end columns come back as dates."""
-    return daily_frame("yf_statements", (canonical, attr),
-                       lambda: yf_retry(lambda: getattr(yf.Ticker(canonical), attr)),
-                       date_columns=True)
+    """A financial statement, cached for a day; period-end columns come back as dates."""
+    return cached_frame("yf_statements", (canonical, attr),
+                        lambda: yf_retry(lambda: getattr(yf.Ticker(canonical), attr)),
+                        ttl=STATEMENTS_TTL, date_columns=True)
 
 
 def get_balance_sheet(
@@ -483,9 +492,9 @@ def get_insider_transactions(
     """Get insider transactions data from yfinance."""
     canonical = normalize_symbol(ticker)
     try:
-        data = daily_frame("yf_insiders", (canonical,),
-                           lambda: yf_retry(lambda: yf.Ticker(canonical).insider_transactions),
-                           parse_dates=["Start Date"])
+        data = cached_frame("yf_insiders", (canonical,),
+                            lambda: yf_retry(lambda: yf.Ticker(canonical).insider_transactions),
+                            ttl=INSIDERS_TTL, parse_dates=["Start Date"])
 
         # Empty is normal here (many valid symbols have no insider filings),
         # so report it plainly rather than treating the symbol as invalid.
