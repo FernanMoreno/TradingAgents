@@ -22,6 +22,7 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_LLM_MAX_CONCURRENCY":  "llm_max_concurrency",
     "TRADINGAGENTS_RESEARCH_MANAGER_LLM": "research_manager_llm",
     "TRADINGAGENTS_PORTFOLIO_MANAGER_LLM": "portfolio_manager_llm",
+    "TRADINGAGENTS_RESOLVE_PENDING_ON_RUN": "resolve_pending_on_run",
     "TRADINGAGENTS_MAX_TOKENS":           "max_tokens",
     # Provider-specific reasoning/thinking knobs (None = each provider's own
     # default). Settable here for non-interactive runs; the CLI also offers an
@@ -114,6 +115,9 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # Optional per-node models; None uses deep_think_llm for these managers.
     "research_manager_llm": None,
     "portfolio_manager_llm": None,
+    # Settle earlier decisions (LLM reflections) at the start of each run.
+    # Set False when `exec reflect` runs on its own schedule after the close.
+    "resolve_pending_on_run": True,
     # Cap on output tokens forwarded to every provider chat client. None leaves
     # each provider at its own default. Set it to bound a model that emits
     # unbounded reasoning/output and hangs or trips a gateway idle timeout

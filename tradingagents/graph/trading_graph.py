@@ -1,9 +1,11 @@
 # TradingAgents/graph/trading_graph.py
 
+import contextvars
 import json
 import logging
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -421,7 +423,7 @@ class TradingAgentsGraph:
             return
 
         benchmark = self._resolve_benchmark(ticker)
-        updates = []
+        ready = []
         for entry in pending:
             raw, alpha, days, resolution_date = self._fetch_returns(
                 ticker, entry["date"], self.config.get("holding_period_days", 5),
@@ -429,6 +431,10 @@ class TradingAgentsGraph:
             )
             if raw is None:
                 continue  # price not available yet — try again next run
+            ready.append((entry, raw, alpha, days, resolution_date))
+
+        def reflect(item):
+            entry, raw, alpha, days, resolution_date = item
             try:
                 reflection = self.reflector.reflect_on_final_decision(
                     final_decision=entry.get("decision", ""),
@@ -442,8 +448,8 @@ class TradingAgentsGraph:
                 # new run: a transient failure leaves the entry pending for the
                 # next one rather than stopping the analysis that was asked for.
                 logger.warning("Reflection failed for %s on %s: %s", ticker, entry["date"], exc)
-                continue
-            updates.append({
+                return None
+            return {
                 "ticker": ticker,
                 "trade_date": entry["date"],
                 "raw_return": raw,
@@ -451,7 +457,21 @@ class TradingAgentsGraph:
                 "holding_days": days,
                 "reflection": reflection,
                 "resolution_date": resolution_date,
-            })
+            }
+
+        # Reflections are independent LLM calls: run a few at once, each in a
+        # copy of this context so run_config and the run caches still apply.
+        # The provider limiter (llm_clients.concurrency) caps the real load.
+        if len(ready) > 1:
+            with ThreadPoolExecutor(max_workers=min(3, len(ready))) as pool:
+                # Copies are taken here, in the calling thread; a copy taken
+                # inside a worker would be the worker's empty context.
+                contexts = [contextvars.copy_context() for _ in ready]
+                results = list(pool.map(lambda pair: pair[0].run(reflect, pair[1]),
+                                        zip(contexts, ready, strict=True)))
+        else:
+            results = [reflect(item) for item in ready]
+        updates = [u for u in results if u is not None]
 
         if updates:
             self.memory_log.batch_update_with_outcomes(updates)
@@ -650,7 +670,8 @@ class TradingAgentsGraph:
         resolved instrument identity for every agent (#814). An entry point that
         assembled the state itself would skip the decision log.
         """
-        self._resolve_pending_entries(company_name)
+        if self.config.get("resolve_pending_on_run", True):
+            self._resolve_pending_entries(company_name)
         return self.propagator.create_initial_state(
             company_name,
             trade_date,

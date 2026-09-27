@@ -1,0 +1,10 @@
+[Unit]
+Description=TradingAgents: settle past decisions (LLM reflections) after the US close
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+ExecStart=@REPO@/.venv/bin/tradingagents exec reflect
+TimeoutStartSec=1h

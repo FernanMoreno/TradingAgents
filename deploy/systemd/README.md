@@ -7,6 +7,10 @@ Two units:
 - `tradingagents-exec-run.timer` → `tradingagents-exec-run.service` — Monday to
   Friday at 10:15 New York time, analyzes every ticker in `execution.yaml` and
   sends or queues orders. It does nothing on a closed market.
+- `tradingagents-exec-reflect.timer` → `tradingagents-exec-reflect.service` — Monday
+  to Friday at 16:30 New York time, settles past decisions (LLM reflections) for
+  the universe, so the morning run does not spend time on them. With this timer
+  enabled, set `TRADINGAGENTS_RESOLVE_PENDING_ON_RUN=false` in `.env`.
 
 ## Install
 
@@ -19,7 +23,8 @@ for unit in deploy/systemd/*.service deploy/systemd/*.timer; do
   sed "s|@REPO@|$REPO|g" "$unit" > ~/.config/systemd/user/"$(basename "$unit")"
 done
 systemctl --user daemon-reload
-systemctl --user enable --now tradingagents-exec-daemon.service tradingagents-exec-run.timer
+systemctl --user enable --now tradingagents-exec-daemon.service tradingagents-exec-run.timer \
+  tradingagents-exec-reflect.timer
 loginctl enable-linger "$USER"   # keep user units running without an open session
 ```
 
