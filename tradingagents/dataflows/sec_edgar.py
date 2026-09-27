@@ -120,6 +120,13 @@ def _fetch_json(url: str) -> dict:
 
 
 def _cached_json(url: str, name: str) -> dict:
+    """Disk-cached EDGAR JSON, parsed once per run."""
+    from .stockstats_utils import run_memo
+
+    return run_memo(("edgar_json", name), lambda: _cached_json_uncached(url, name))[0]
+
+
+def _cached_json_uncached(url: str, name: str) -> dict:
     path = Path(get_config()["data_cache_dir"]) / "sec_edgar" / name
     if path.exists() and time.time() - path.stat().st_mtime < _CACHE_TTL_SECONDS:
         try:
