@@ -73,6 +73,22 @@ def _raw_ticker_news(canonical: str, limit: int) -> list:
     return list(run_memo(("yahoo_news", canonical, limit), fetch)[0])
 
 
+# Global news changes through the day; shared across tickers only briefly.
+GLOBAL_NEWS_CACHE_TTL = 15 * 60
+
+
+def _search_news(query: str, limit: int) -> list:
+    """Yahoo news search results for ``query``, shared across tickers for 15 minutes."""
+    from .daily_cache import cached_json
+
+    def fetch():
+        search = yf_retry(lambda: yf.Search(query=query, news_count=limit, enable_fuzzy_query=True))
+        return list(search.news or [])
+
+    return cached_json("yahoo_global_news", (query, limit), fetch, ttl=GLOBAL_NEWS_CACHE_TTL,
+                       switch="macro_cache")
+
+
 def fetch_news_items(ticker: str, start_date: str, end_date: str) -> list:
     """Window-filtered articles for ``ticker`` as structured ``NewsItem`` objects.
 
@@ -104,8 +120,7 @@ def fetch_global_news_items(curr_date: str, look_back_days: int | None = None,
     start_dt = curr_dt - relativedelta(days=look_back_days)
     items, seen = [], set()
     for query in config["global_news_queries"]:
-        search = yf_retry(lambda q=query: yf.Search(query=q, news_count=limit, enable_fuzzy_query=True))
-        for article in search.news or []:
+        for article in _search_news(query, limit):
             data = _extract_article_data(article)
             if in_window(data["pub_date"], start_dt, curr_dt) and data["title"] not in seen:
                 seen.add(data["title"])
@@ -209,13 +224,7 @@ def get_global_news_yfinance(
 
     try:
         for query in search_queries:
-            search = yf_retry(lambda q=query: yf.Search(
-                query=q,
-                news_count=limit,
-                enable_fuzzy_query=True,
-            ))
-
-            for article in search.news or []:
+            for article in _search_news(query, limit):
                 # Window first: the limit counts what the run may read, so an
                 # out-of-window article must not spend the budget or cut the
                 # remaining searches short (#1356). Flat articles are filtered

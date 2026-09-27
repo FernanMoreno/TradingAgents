@@ -25,6 +25,7 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_RESOLVE_PENDING_ON_RUN": "resolve_pending_on_run",
     "TRADINGAGENTS_SOCIAL_MAX_RETRY_WAIT": "social_max_retry_wait",
     "TRADINGAGENTS_FUNDAMENTALS_CACHE":   "fundamentals_cache",
+    "TRADINGAGENTS_MACRO_CACHE":          "macro_cache",
     "TRADINGAGENTS_MAX_TOKENS":           "max_tokens",
     # Provider-specific reasoning/thinking knobs (None = each provider's own
     # default). Settable here for non-interactive runs; the CLI also offers an
@@ -125,6 +126,8 @@ DEFAULT_CONFIG = _apply_env_overrides({
     "social_max_retry_wait": None,
     # Cache company profile (15 min), insider filings (1 h) and statements (24 h).
     "fundamentals_cache": True,
+    # Share FRED (6 h), global news (15 min) and Polymarket (15 min) across tickers.
+    "macro_cache": True,
     # Cap on output tokens forwarded to every provider chat client. None leaves
     # each provider at its own default. Set it to bound a model that emits
     # unbounded reasoning/output and hangs or trips a gateway idle timeout

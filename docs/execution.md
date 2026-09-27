@@ -83,6 +83,9 @@ Fundamentals are cached on disk by how fast each type changes: the company
 profile for 15 minutes (market cap, P/E and averages move with the price),
 insider transactions for 1 hour, financial statements for 24 hours. Set
 `TRADINGAGENTS_FUNDAMENTALS_CACHE=off` to always ask Yahoo.
+Market-wide data is shared across the tickers of a run: global news and
+Polymarket for 15 minutes, FRED macro series for 6 hours
+(`TRADINGAGENTS_MACRO_CACHE=off` disables it).
 
 ## Approval
 
