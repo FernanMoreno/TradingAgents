@@ -30,12 +30,12 @@ def test_provider_kwargs_carry_the_configured_timeout():
 
 
 @pytest.mark.unit
-def test_default_timeout_is_300_seconds_and_env_overrides(monkeypatch):
+def test_default_timeout_is_900_seconds_and_env_overrides(monkeypatch):
     import importlib
 
     from tradingagents import default_config
 
-    assert default_config.DEFAULT_CONFIG["llm_timeout"] == 300.0
+    assert default_config.DEFAULT_CONFIG["llm_timeout"] == 900.0
     monkeypatch.setenv("TRADINGAGENTS_LLM_TIMEOUT", "120")
     try:
         assert importlib.reload(default_config).DEFAULT_CONFIG["llm_timeout"] == 120.0
