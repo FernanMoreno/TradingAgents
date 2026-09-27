@@ -27,8 +27,8 @@ def _now() -> float:
     return time.time()
 
 
-def _enabled() -> bool:
-    return bool(get_config().get("fundamentals_cache", True))
+def _enabled(switch: str) -> bool:
+    return bool(get_config().get(switch, True))
 
 
 def _path(namespace: str, key: tuple, suffix: str) -> Path:
@@ -53,9 +53,12 @@ def _write(path: Path, text: str) -> None:
 
 
 def cached_json(namespace: str, key: tuple, compute: Callable[[], Any], ttl: float,
-                keep: Callable[[Any], bool] = bool) -> Any:
-    """``compute()`` at most once per ``ttl`` seconds and ``key``; only ``keep`` results are stored."""
-    if not _enabled():
+                keep: Callable[[Any], bool] = bool, switch: str = "fundamentals_cache") -> Any:
+    """``compute()`` at most once per ``ttl`` seconds and ``key``; only ``keep`` results are stored.
+
+    ``switch`` names the config key that enables this cache family.
+    """
+    if not _enabled(switch):
         return compute()
     path = _path(namespace, key, "json")
     if _fresh(path, ttl):
@@ -70,15 +73,15 @@ def cached_json(namespace: str, key: tuple, compute: Callable[[], Any], ttl: flo
 
 
 def cached_frame(namespace: str, key: tuple, compute: Callable[[], pd.DataFrame | None], ttl: float,
-                 *, date_columns: bool = False, parse_dates: list[str] | None = None
-                 ) -> pd.DataFrame | None:
+                 *, date_columns: bool = False, parse_dates: list[str] | None = None,
+                 switch: str = "fundamentals_cache") -> pd.DataFrame | None:
     """A DataFrame computed at most once per ``ttl`` seconds and ``key``, cached as CSV.
 
     ``date_columns`` restores column labels as timestamps (financial statements
     are keyed by period end); ``parse_dates`` restores date-valued columns.
     Empty or missing frames are not stored.
     """
-    if not _enabled():
+    if not _enabled(switch):
         return compute()
     path = _path(namespace, key, "csv")
     if _fresh(path, ttl):

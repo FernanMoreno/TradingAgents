@@ -132,7 +132,20 @@ def _fred_today() -> str:
     return datetime.now(FRED_TZ).strftime("%Y-%m-%d")
 
 
+# FRED series publish at most daily; shared across tickers for this long.
+FRED_CACHE_TTL = 6 * 60 * 60
+
+
 def _request(path: str, params: dict) -> dict:
+    """GET a FRED endpoint (cached; the API key is never part of the cache)."""
+    from .daily_cache import cached_json
+
+    return cached_json("fred", (path, tuple(sorted(params.items()))),
+                       lambda: _request_uncached(path, params), ttl=FRED_CACHE_TTL,
+                       switch="macro_cache")
+
+
+def _request_uncached(path: str, params: dict) -> dict:
     """GET a FRED endpoint, surfacing FRED's JSON error body on a bad request."""
     api_key = get_api_key()
     response = get_scrubbed(

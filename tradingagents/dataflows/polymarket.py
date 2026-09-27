@@ -28,7 +28,19 @@ REQUEST_TIMEOUT = 30
 DEFAULT_LIMIT = 6
 
 
+# Market probabilities move during the day; shared across tickers only briefly.
+POLYMARKET_CACHE_TTL = 15 * 60
+
+
 def _request(path: str, params: dict) -> dict:
+    from .daily_cache import cached_json
+
+    return cached_json("polymarket", (path, tuple(sorted(params.items()))),
+                       lambda: _request_uncached(path, params), ttl=POLYMARKET_CACHE_TTL,
+                       switch="macro_cache")
+
+
+def _request_uncached(path: str, params: dict) -> dict:
     response = requests.get(
         f"{GAMMA_BASE}/{path}", params=params, timeout=REQUEST_TIMEOUT
     )
