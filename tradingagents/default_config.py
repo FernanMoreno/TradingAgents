@@ -19,6 +19,7 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_BENCHMARK_TICKER":     "benchmark_ticker",
     "TRADINGAGENTS_TEMPERATURE":          "temperature",
     "TRADINGAGENTS_LLM_MAX_RETRIES":      "llm_max_retries",
+    "TRADINGAGENTS_LLM_MAX_CONCURRENCY":  "llm_max_concurrency",
     "TRADINGAGENTS_MAX_TOKENS":           "max_tokens",
     # Provider-specific reasoning/thinking knobs (None = each provider's own
     # default). Settable here for non-interactive runs; the CLI also offers an
@@ -106,6 +107,8 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # Go. Go deliberately makes one request and stops on 429, so it never
     # retries into a quota/rate-limit response.
     "llm_max_retries": None,
+    # Concurrent LLM calls per provider in one process (OpenCode Go only for now).
+    "llm_max_concurrency": 4,
     # Cap on output tokens forwarded to every provider chat client. None leaves
     # each provider at its own default. Set it to bound a model that emits
     # unbounded reasoning/output and hangs or trips a gateway idle timeout

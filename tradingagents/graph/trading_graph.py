@@ -35,6 +35,7 @@ from tradingagents.dataflows.utils import get_current_date, safe_ticker_componen
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.evidence.context import quarantine_scope
 from tradingagents.llm_clients import create_llm_client
+from tradingagents.llm_clients.concurrency import configure_limit
 from tradingagents.llm_clients.opencode_go_models import (
     is_opencode_go_quick_model_compatible,
 )
@@ -241,6 +242,7 @@ class TradingAgentsGraph:
             if not session_id:
                 session_id = uuid.uuid4().hex
             self._opencode_go_session_id = str(session_id)
+            configure_limit("opencode_go", self.config.get("llm_max_concurrency") or 4)
             kwargs["opencode_go_session_id"] = self._opencode_go_session_id
 
         # Sampling temperature is cross-provider: forward it whenever set.
