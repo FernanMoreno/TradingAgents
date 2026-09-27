@@ -76,6 +76,16 @@ four have reported. The debates stay sequential: each participant answers the
 previous one. Set `TRADINGAGENTS_PARALLEL_ANALYSTS=false` to run them one by
 one (the library and the interactive CLI do that by default).
 
+## Debate mode (experimental)
+
+`TRADINGAGENTS_DEBATE_MODE=parallel_first` makes the first round of each debate
+speak at once: Bull and Bear, then Aggressive, Conservative and Neutral, all
+answering the same inputs; the Research Manager and Portfolio Manager judge.
+Research suggests the value of a debate is in keeping disagreement, and more
+rounds do not help, so this can save about 6 minutes per ticker without losing
+the diversity of views. It is off by default (`sequential`): compare decisions
+in paper before switching.
+
 ## Where the time goes
 
 Every analysis records, per graph node, the number of LLM calls, their seconds

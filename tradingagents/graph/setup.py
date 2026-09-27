@@ -1,7 +1,10 @@
 # TradingAgents/graph/setup.py
 
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from langchain_core.runnables import RunnableLambda
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 
@@ -34,6 +37,79 @@ DEBATE_PATH_MAP = {
     "Bear Researcher": "Bear Researcher",
     "Research Manager": "Research Manager",
 }
+DEBATE_MODES = ("sequential", "parallel_first")
+
+INVESTMENT_DEBATERS = (("Bull Researcher", "bull_history"), ("Bear Researcher", "bear_history"))
+RISK_DEBATERS = (
+    ("Aggressive Analyst", "aggressive", "Aggressive"),
+    ("Conservative Analyst", "conservative", "Conservative"),
+    ("Neutral Analyst", "neutral", "Neutral"),
+)
+
+
+def _run_at_once(named_nodes, state, config):
+    """Run debater nodes on the same state at once; results in the given order.
+
+    Each call runs in a context copied here (run config, caches, callbacks) and
+    under its own node name, so per-node timings still name each debater.
+    """
+    contexts = [contextvars.copy_context() for _ in named_nodes]
+
+    def call(ctx, name, node):
+        runnable = RunnableLambda(node, name=name)
+        metadata = {**(config or {}).get("metadata", {}), "langgraph_node": name}
+        return ctx.run(runnable.invoke, state, {**(config or {}), "metadata": metadata,
+                                                "run_name": name})
+
+    with ThreadPoolExecutor(max_workers=len(named_nodes), thread_name_prefix="debate") as pool:
+        futures = [pool.submit(call, ctx, name, node)
+                   for ctx, (name, node) in zip(contexts, named_nodes, strict=True)]
+        return [f.result() for f in futures]
+
+
+def investment_debate_round(bull_node, bear_node):
+    """First investment round with Bull and Bear speaking at once (spec 010).
+
+    Both answer the same state, so neither anchors on the other; the record keeps
+    a fixed Bull-then-Bear order whatever finishes first.
+    """
+    def node(state, config=None):
+        before = state["investment_debate_state"]
+        bull, bear = (r["investment_debate_state"] for r in _run_at_once(
+            [(INVESTMENT_DEBATERS[0][0], bull_node), (INVESTMENT_DEBATERS[1][0], bear_node)],
+            state, config))
+        merged = dict(before)
+        merged.update({
+            "history": before.get("history", "") + "\n" + bull["current_response"]
+                       + "\n" + bear["current_response"],
+            "bull_history": bull["bull_history"],
+            "bear_history": bear["bear_history"],
+            "current_response": bear["current_response"],
+            "count": before["count"] + 2,
+        })
+        return {"investment_debate_state": merged}
+    return node
+
+
+def risk_debate_round(nodes):
+    """First risk round with the three analysts speaking at once (spec 010)."""
+    def node(state, config=None):
+        before = state["risk_debate_state"]
+        results = [r["risk_debate_state"] for r in _run_at_once(
+            [(name, nodes[name]) for name, _, _ in RISK_DEBATERS], state, config)]
+        merged = dict(before)
+        history = before.get("history", "")
+        for (_name, key, _label), out in zip(RISK_DEBATERS, results, strict=True):
+            argument = out[f"current_{key}_response"]
+            history += "\n" + argument
+            merged[f"{key}_history"] = out[f"{key}_history"]
+            merged[f"current_{key}_response"] = argument
+        merged.update({"history": history, "latest_speaker": RISK_DEBATERS[-1][2],
+                       "count": before["count"] + len(RISK_DEBATERS)})
+        return {"risk_debate_state": merged}
+    return node
+
+
 RISK_ANALYSIS_PATH_MAP = {
     "Aggressive Analyst": "Aggressive Analyst",
     "Conservative Analyst": "Conservative Analyst",
@@ -53,6 +129,7 @@ class GraphSetup:
         conditional_logic: ConditionalLogic,
         node_llms: dict[str, Any] | None = None,
         parallel_analysts: bool = False,
+        debate_mode: str = "sequential",
     ):
         """Initialize with required components.
 
@@ -63,6 +140,9 @@ class GraphSetup:
         self.deep_thinking_llm = deep_thinking_llm
         self.node_llms = node_llms or {}
         self.parallel_analysts = parallel_analysts
+        if debate_mode not in DEBATE_MODES:
+            raise ValueError(f"debate_mode must be one of {DEBATE_MODES}, got {debate_mode!r}")
+        self.debate_mode = debate_mode
         self.tool_nodes = tool_nodes
         self.conditional_logic = conditional_logic
 
@@ -150,6 +230,16 @@ class GraphSetup:
         workflow.add_node("Neutral Analyst", neutral_analyst)
         workflow.add_node("Conservative Analyst", conservative_analyst)
         workflow.add_node("Portfolio Manager", portfolio_manager_node)
+        parallel_debate = self.debate_mode == "parallel_first"
+        if parallel_debate:
+            workflow.add_node("Investment Debate",
+                              investment_debate_round(bull_researcher_node, bear_researcher_node))
+            workflow.add_node("Risk Debate", risk_debate_round({
+                "Aggressive Analyst": aggressive_analyst,
+                "Conservative Analyst": conservative_analyst,
+                "Neutral Analyst": neutral_analyst,
+            }))
+        debate_entry = "Investment Debate" if parallel_debate else "Bull Researcher"
 
         # Define edges
         # Start with the first analyst
@@ -157,7 +247,7 @@ class GraphSetup:
             for spec in plan.specs:
                 workflow.add_edge(START, spec.agent_node)
             # The debate waits for every analyst branch.
-            workflow.add_edge([spec.agent_node for spec in plan.specs], "Bull Researcher")
+            workflow.add_edge([spec.agent_node for spec in plan.specs], debate_entry)
         else:
             workflow.add_edge(START, plan.specs[0].agent_node)
 
@@ -179,19 +269,21 @@ class GraphSetup:
             if i < len(plan.specs) - 1:
                 workflow.add_edge(current_clear, plan.specs[i + 1].agent_node)
             else:
-                workflow.add_edge(current_clear, "Bull Researcher")
+                workflow.add_edge(current_clear, debate_entry)
 
         # Both research-debate edges share the complete DEBATE_PATH_MAP (#1088).
-        for debate_node in ("Bull Researcher", "Bear Researcher"):
+        for debate_node in ("Bull Researcher", "Bear Researcher") + (
+                ("Investment Debate",) if parallel_debate else ()):
             workflow.add_conditional_edges(
                 debate_node,
                 self.conditional_logic.should_continue_debate,
                 DEBATE_PATH_MAP,
             )
         workflow.add_edge("Research Manager", "Trader")
-        workflow.add_edge("Trader", "Aggressive Analyst")
+        workflow.add_edge("Trader", "Risk Debate" if parallel_debate else "Aggressive Analyst")
         # All three risk edges share the complete RISK_ANALYSIS_PATH_MAP (#1088).
-        for risk_node in ("Aggressive Analyst", "Conservative Analyst", "Neutral Analyst"):
+        for risk_node in ("Aggressive Analyst", "Conservative Analyst", "Neutral Analyst") + (
+                ("Risk Debate",) if parallel_debate else ()):
             workflow.add_conditional_edges(
                 risk_node,
                 self.conditional_logic.should_continue_risk_analysis,
