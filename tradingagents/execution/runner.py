@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,6 +23,11 @@ from tradingagents.portfolio import PortfolioContext, Position
 logger = logging.getLogger(__name__)
 
 LEASE_TTL_SECONDS = 3600
+# Concurrent tickers in one process: the fresh snapshot, the gate and the
+# submit/queue step run one at a time, so daily and exposure limits always see
+# every order already sent. The slow analysis stays outside. Across processes
+# the lease does the same job.
+_EXECUTION_LOCK = threading.Lock()
 _ALREADY_SENT = {IntentState.SUBMITTING, IntentState.SUBMITTED, IntentState.UNKNOWN}
 # Decided by a human or expiry: a rerun must not re-ask or override it.
 _AWAITING = {IntentState.PENDING_APPROVAL, IntentState.APPROVED, IntentState.REJECTED,
@@ -60,10 +66,15 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
                evidence_fn: Callable[[str, str, str], EvidenceSummary] | None = None,
                approval: ApprovalPolicy | None = None,
                notify: Callable[[OrderIntent, str], None] | None = None,
-               now: Callable[[], float] = time.time, live_enabled: bool = False) -> RunOutcome:
+               now: Callable[[], float] = time.time, live_enabled: bool = False,
+               hold_lease: bool = True) -> RunOutcome:
     """``approval`` None sends gated intents directly (library use); the CLI
-    always passes the operator's policy, which defaults to manual."""
-    if not store.acquire_lease(run_id, LEASE_TTL_SECONDS):
+    always passes the operator's policy, which defaults to manual.
+
+    ``hold_lease=False`` is for callers that already hold the lease for a whole
+    universe run; the function then neither takes nor releases it.
+    """
+    if hold_lease and not store.acquire_lease(run_id, LEASE_TTL_SECONDS):
         return RunOutcome(None, None, "lease_held")
     try:
         # Stop before spending an analysis when nothing may be sent.
@@ -97,33 +108,51 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
         evidence = _assess(evidence_fn, intent) if config.evidence.enabled else None
         if evidence is not None:
             audit.append("evidence", evidence.model_dump(), intent_id=intent.intent_id)
-        result = evaluate(intent, snapshot, config, store, evidence=evidence,
-                          live_enabled=live_enabled)
-        audit.append("gate", {"ok": result.ok, "reason": result.reason, "qty": result.intent.qty},
-                     intent_id=intent.intent_id)
-        if not result.ok:
-            rejected = result.intent.model_copy(update={"state": IntentState.REJECTED_BY_GATE,
-                                                        "reason": result.reason})
-            if existing is None:
-                store.insert_intent(rejected)
-            return RunOutcome(rejected, IntentState.REJECTED_BY_GATE, result.reason)
-
-        gated = result.intent.model_copy(
-            update={"evidence_strength": evidence.strength if evidence else None})
-        if approval is not None:
-            required, why = needs_approval(gated, gated.evidence_strength, approval, config.limits)
-            if required:
-                return _queue(gated, why, approval, existing, store, audit, notify, now())
-
-        if existing is None:
-            store.insert_intent(gated)
-        elif not store.reopen(gated, expected=existing.state):
-            # Another run moved it meanwhile; never send from a stale read.
-            current = store.get_intent(intent.intent_id)
-            return RunOutcome(current, current.state if current else None, "already_submitted")
-        return _submit(gated, broker, store, audit)
+        with _EXECUTION_LOCK:
+            return _gate_and_send(intent, evidence, config, broker, store, audit, approval, notify,
+                                  now, live_enabled)
     finally:
-        store.release_lease(run_id)
+        if hold_lease:
+            store.release_lease(run_id)
+
+
+def _gate_and_send(intent: OrderIntent, evidence: EvidenceSummary | None, config: ExecutionConfig,
+                   broker: BrokerPort, store: ExecutionStore, audit: AuditLog,
+                   approval: ApprovalPolicy | None, notify, now: Callable[[], float],
+                   live_enabled: bool) -> RunOutcome:
+    """Gate against a fresh book and send or queue; callers hold ``_EXECUTION_LOCK``."""
+    # Another worker may have handled the same intent since the first check.
+    existing = store.find_by_client_order_id(intent.client_order_id)
+    if existing is not None and existing.state in _ALREADY_SENT:
+        return RunOutcome(existing, existing.state, "already_submitted")
+    if existing is not None and existing.state in _AWAITING:
+        return RunOutcome(existing, existing.state, "already_pending")
+    snapshot = broker.snapshot()
+    result = evaluate(intent, snapshot, config, store, evidence=evidence,
+                      live_enabled=live_enabled)
+    audit.append("gate", {"ok": result.ok, "reason": result.reason, "qty": result.intent.qty},
+                 intent_id=intent.intent_id)
+    if not result.ok:
+        rejected = result.intent.model_copy(update={"state": IntentState.REJECTED_BY_GATE,
+                                                    "reason": result.reason})
+        if existing is None:
+            store.insert_intent(rejected)
+        return RunOutcome(rejected, IntentState.REJECTED_BY_GATE, result.reason)
+
+    gated = result.intent.model_copy(
+        update={"evidence_strength": evidence.strength if evidence else None})
+    if approval is not None:
+        required, why = needs_approval(gated, gated.evidence_strength, approval, config.limits)
+        if required:
+            return _queue(gated, why, approval, existing, store, audit, notify, now())
+
+    if existing is None:
+        store.insert_intent(gated)
+    elif not store.reopen(gated, expected=existing.state):
+        # Another run moved it meanwhile; never send from a stale read.
+        current = store.get_intent(intent.intent_id)
+        return RunOutcome(current, current.state if current else None, "already_submitted")
+    return _submit(gated, broker, store, audit)
 
 
 def _queue(intent: OrderIntent, why: str, approval: ApprovalPolicy, existing: OrderIntent | None,

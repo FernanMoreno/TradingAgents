@@ -60,6 +60,9 @@ class ExecutionConfig(BaseModel):
     # First of two independent switches for real money; the other is the
     # TRADINGAGENTS_LIVE_CONFIRM phrase checked by the CLI at start-up.
     allow_live: bool = False
+    # Tickers analyzed at once. 1 keeps the sequential path; raise it only with
+    # an LLM concurrency limit in place, since provider rate limits abort a ticker.
+    concurrency: int = Field(default=1, ge=1, le=8)
 
     @field_validator("universe")
     @classmethod
