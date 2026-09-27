@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from tradingagents.dataflows.stockstats_utils import ohlcv_scope
 from tradingagents.evidence.models import EvidenceSummary
 from tradingagents.execution.approval import ApprovalPolicy, needs_approval
 from tradingagents.execution.audit import AuditLog
@@ -77,47 +78,56 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
     if hold_lease and not store.acquire_lease(run_id, LEASE_TTL_SECONDS):
         return RunOutcome(None, None, "lease_held")
     try:
-        # Stop before spending an analysis when nothing may be sent.
-        if store.kill_switch().active:
-            return RunOutcome(None, None, "kill_switch")
-        before = broker.snapshot()
-        final_state, _signal = graph.propagate(ticker, trade_date, portfolio=portfolio_from_snapshot(before))
-        timing = getattr(graph, "last_llm_timings", None)
-        if timing is not None:
-            # Node names and numbers only; never prompt or response text.
-            audit.append("llm_timings", {"ticker": ticker, "by_node": timing.summary()})
-        decision = final_state.get("final_decision_structured")
-        if not decision:
-            audit.append("decision", {"ticker": ticker, "trade_date": trade_date,
-                                      "result": "no_structured_decision"})
-            return RunOutcome(None, None, "no_structured_decision")
-
-        # Re-read the book: the analysis can take minutes.
-        snapshot = broker.snapshot()
-        intent = build_intent(decision, final_state.get("trader_proposal_structured"), ticker,
-                              trade_date, run_id, config, snapshot, reference_price(ticker))
-        if intent is None:
-            audit.append("decision", {"ticker": ticker, "rating": decision.get("rating"),
-                                      "result": "no_action"})
-            return RunOutcome(None, None, "no_action")
-
-        existing = store.find_by_client_order_id(intent.client_order_id)
-        if existing is not None and existing.state in _ALREADY_SENT:
-            return RunOutcome(existing, existing.state, "already_submitted")
-        if existing is not None and existing.state in _AWAITING:
-            return RunOutcome(existing, existing.state, "already_pending")
-
-        audit.append("decision", {"ticker": ticker, "rating": intent.rating, "qty": intent.qty,
-                                  "sizing_source": intent.sizing_source}, intent_id=intent.intent_id)
-        evidence = _assess(evidence_fn, intent) if config.evidence.enabled else None
-        if evidence is not None:
-            audit.append("evidence", evidence.model_dump(), intent_id=intent.intent_id)
-        with _EXECUTION_LOCK:
-            return _gate_and_send(intent, evidence, config, broker, store, audit, approval, notify,
-                                  now, live_enabled)
+        # One price load per symbol for the analysis, reference price and evidence.
+        with ohlcv_scope():
+            return _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit,
+                                     run_id, reference_price, evidence_fn, approval, notify, now,
+                                     live_enabled)
     finally:
         if hold_lease:
             store.release_lease(run_id)
+
+
+def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, run_id,
+                      reference_price, evidence_fn, approval, notify, now, live_enabled) -> RunOutcome:
+    # Stop before spending an analysis when nothing may be sent.
+    if store.kill_switch().active:
+        return RunOutcome(None, None, "kill_switch")
+    before = broker.snapshot()
+    final_state, _signal = graph.propagate(ticker, trade_date, portfolio=portfolio_from_snapshot(before))
+    timing = getattr(graph, "last_llm_timings", None)
+    if timing is not None:
+        # Node names and numbers only; never prompt or response text.
+        audit.append("llm_timings", {"ticker": ticker, "by_node": timing.summary()})
+    decision = final_state.get("final_decision_structured")
+    if not decision:
+        audit.append("decision", {"ticker": ticker, "trade_date": trade_date,
+                                  "result": "no_structured_decision"})
+        return RunOutcome(None, None, "no_structured_decision")
+
+    # Re-read the book: the analysis can take minutes.
+    snapshot = broker.snapshot()
+    intent = build_intent(decision, final_state.get("trader_proposal_structured"), ticker,
+                          trade_date, run_id, config, snapshot, reference_price(ticker))
+    if intent is None:
+        audit.append("decision", {"ticker": ticker, "rating": decision.get("rating"),
+                                  "result": "no_action"})
+        return RunOutcome(None, None, "no_action")
+
+    existing = store.find_by_client_order_id(intent.client_order_id)
+    if existing is not None and existing.state in _ALREADY_SENT:
+        return RunOutcome(existing, existing.state, "already_submitted")
+    if existing is not None and existing.state in _AWAITING:
+        return RunOutcome(existing, existing.state, "already_pending")
+
+    audit.append("decision", {"ticker": ticker, "rating": intent.rating, "qty": intent.qty,
+                              "sizing_source": intent.sizing_source}, intent_id=intent.intent_id)
+    evidence = _assess(evidence_fn, intent) if config.evidence.enabled else None
+    if evidence is not None:
+        audit.append("evidence", evidence.model_dump(), intent_id=intent.intent_id)
+    with _EXECUTION_LOCK:
+        return _gate_and_send(intent, evidence, config, broker, store, audit, approval, notify,
+                              now, live_enabled)
 
 
 def _gate_and_send(intent: OrderIntent, evidence: EvidenceSummary | None, config: ExecutionConfig,

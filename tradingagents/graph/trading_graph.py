@@ -31,6 +31,7 @@ from tradingagents.agents.utils.agent_utils import (
 )
 from tradingagents.agents.utils.memory import TradingMemoryLog
 from tradingagents.dataflows.config import run_config, set_config
+from tradingagents.dataflows.stockstats_utils import ohlcv_scope
 from tradingagents.dataflows.utils import get_current_date, safe_ticker_component
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.evidence.context import quarantine_scope
@@ -514,7 +515,7 @@ class TradingAgentsGraph:
         trade_date = _validate_trade_date(trade_date)
         self.ticker = company_name
 
-        with run_config(self.config), quarantine_scope(self._quarantine_extractor()), \
+        with run_config(self.config), ohlcv_scope(), quarantine_scope(self._quarantine_extractor()), \
                 self.checkpoint_scope(company_name, trade_date, asset_type, portfolio) as thread_id_value:
             return self._run_graph(
                 company_name, trade_date, asset_type=asset_type,

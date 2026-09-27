@@ -1,6 +1,8 @@
 import logging
 import os
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Annotated
 
 import pandas as pd
@@ -193,7 +195,93 @@ def _cache_is_fresh(data_file, curr_date_dt, now) -> bool:
     return curr_date_dt.date() < now.date() or (now - written).total_seconds() <= OHLCV_CACHE_TTL_SECONDS
 
 
+# Frames already loaded in the current run (spec 014). None outside a scope.
+_memo: ContextVar[dict | None] = ContextVar("tradingagents_ohlcv_memo", default=None)
+
+# Incremental refresh: only a cache this complete and this recent is extended
+# with a short tail download; anything else is fetched in full.
+_INCREMENTAL_MIN_YEARS = 4.5
+_INCREMENTAL_MAX_AGE_DAYS = 10
+_INCREMENTAL_OVERLAP_DAYS = 5
+
+
+@contextmanager
+def ohlcv_scope():
+    """Reuse each (symbol, date, fill_gaps) frame for the rest of the block.
+
+    Nested scopes share the outer one. The memo never outlives the block, so a
+    later run still sees a fresh intraday bar (#1150).
+    """
+    if _memo.get() is not None:
+        yield
+        return
+    token = _memo.set({})
+    try:
+        yield
+    finally:
+        _memo.reset(token)
+
+
 def load_ohlcv(symbol: str, curr_date: str, fill_gaps: bool = True) -> pd.DataFrame:
+    """``_load_ohlcv`` memoized inside an ``ohlcv_scope``; callers get copies."""
+    memo = _memo.get()
+    if memo is None:
+        return _load_ohlcv(symbol, curr_date, fill_gaps)
+    key = (normalize_symbol(symbol), str(curr_date), fill_gaps)
+    if key not in memo:
+        memo[key] = _load_ohlcv(symbol, curr_date, fill_gaps)
+    return memo[key].copy()
+
+
+def _download(canonical: str, start: str, end: str) -> pd.DataFrame:
+    downloaded = yf_retry(lambda: yf.download(
+        canonical,
+        start=start,
+        end=end,
+        multi_level_index=False,
+        progress=False,
+        auto_adjust=True,
+    ))
+    return _ensure_date_column(downloaded.reset_index())
+
+
+def _extend_cache(cached: pd.DataFrame, canonical: str, now: pd.Timestamp,
+                  end_str: str) -> pd.DataFrame | None:
+    """History plus a short tail download, or None when a full download is needed.
+
+    Prices are split/dividend adjusted, so an adjustment rewrites history: when
+    the overlapping closes differ, the cached history is no longer valid.
+    """
+    try:
+        dates = pd.to_datetime(cached["Date"])
+    except (KeyError, ValueError, TypeError):
+        return None
+    if dates.empty or (dates.max() - dates.min()).days < _INCREMENTAL_MIN_YEARS * 365:
+        return None
+    last = dates.max()
+    if (now.normalize() - last).days > _INCREMENTAL_MAX_AGE_DAYS:
+        return None
+    start = (last - pd.Timedelta(days=_INCREMENTAL_OVERLAP_DAYS)).strftime("%Y-%m-%d")
+    try:
+        tail = _download(canonical, start, end_str)
+    except Exception as exc:  # a failed tail is not an error: fall back to the full download
+        logger.info("%s: incremental OHLCV refresh failed (%s); downloading in full", canonical, exc)
+        return None
+    if tail.empty or "Close" not in tail.columns:
+        return None
+    history = cached.assign(Date=dates)
+    tail = tail.assign(Date=pd.to_datetime(tail["Date"]))
+    overlap = history.merge(tail[["Date", "Close"]], on="Date", suffixes=("", "_new"))
+    if overlap.empty:
+        return None
+    old, new = overlap["Close"].astype(float), overlap["Close_new"].astype(float)
+    if not ((old - new).abs() <= old.abs() * 1e-6 + 1e-9).all():
+        return None
+    kept = history[history["Date"] < tail["Date"].min()]
+    return pd.concat([kept, tail], ignore_index=True)
+
+
+def _load_ohlcv(symbol: str, curr_date: str, fill_gaps: bool = True) -> pd.DataFrame:
     """Fetch OHLCV data with caching, filtered to prevent look-ahead bias.
 
     Downloads 5 years of data up to today and caches per symbol. On
@@ -232,25 +320,22 @@ def load_ohlcv(symbol: str, curr_date: str, fill_gaps: bool = True) -> pd.DataFr
     # transient rate limit). Treat an empty/columnless cache as a miss and
     # re-fetch rather than serving the poisoned file forever.
     data = None
+    cached = None
     if os.path.exists(data_file):
         cached = pd.read_csv(data_file, on_bad_lines="skip", encoding="utf-8")
-        if (
-            not cached.empty
-            and "Close" in cached.columns
-            and _cache_is_fresh(data_file, curr_date_dt, now)
-        ):
+        if cached.empty or "Close" not in cached.columns:
+            cached = None
+        elif _cache_is_fresh(data_file, curr_date_dt, now):
             data = cached
 
+    if data is None and cached is not None:
+        extended = _extend_cache(cached, canonical, now, end_str)
+        if extended is not None:
+            extended.to_csv(data_file, index=False, encoding="utf-8")
+            data = extended
+
     if data is None:
-        downloaded = yf_retry(lambda: yf.download(
-            canonical,
-            start=start_str,
-            end=end_str,
-            multi_level_index=False,
-            progress=False,
-            auto_adjust=True,
-        ))
-        downloaded = _ensure_date_column(downloaded.reset_index())
+        downloaded = _download(canonical, start_str, end_str)
         # Only cache real data — never persist an empty frame.
         if downloaded.empty or "Close" not in downloaded.columns:
             raise_for_empty(symbol, canonical, "price rows")
