@@ -62,6 +62,11 @@ less. Any other 429 means a usage window is exhausted (Go limits are $12 per
 without a fallback. Start with `concurrency: 2` and watch the audit for
 `ticker_error` quota messages.
 
+Each LLM request may take at most `TRADINGAGENTS_LLM_TIMEOUT` seconds
+(default 300; the longest measured call took about 240 s). A request that times
+out, usually a stalled connection, is retried once. Without this limit the SDK
+waited 600 s and then failed the ticker.
+
 ## Where the time goes
 
 Every analysis records, per graph node, the number of LLM calls, their seconds

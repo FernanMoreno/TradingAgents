@@ -264,6 +264,12 @@ class TradingAgentsGraph:
             configure_limit("opencode_go", self.config.get("llm_max_concurrency") or 4)
             kwargs["opencode_go_session_id"] = self._opencode_go_session_id
 
+        # Request timeout is cross-provider: without it the SDK default (600 s
+        # for OpenAI-compatible clients) lets a stalled response hold a ticker.
+        timeout = self.config.get("llm_timeout")
+        if timeout is not None and timeout != "":
+            kwargs["timeout"] = float(timeout)
+
         # Sampling temperature is cross-provider: forward it whenever set.
         # float() here so a value coming from a TRADINGAGENTS_TEMPERATURE env
         # string ("0.2") works the same as a programmatic float.
