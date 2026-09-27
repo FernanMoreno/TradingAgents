@@ -11,6 +11,7 @@ import os
 from typing import Any
 
 from .base_client import BaseLLMClient
+from .concurrency import call_with_limits
 from .openai_client import NormalizedChatOpenAI
 from .opencode_go_messages import OpenCodeGoMessages
 from .opencode_go_models import OPENCODE_GO_MODELS, OpenCodeGoModelSpec
@@ -81,7 +82,9 @@ class _OpenCodeGoErrorMixin:
 
     def invoke(self, input, config=None, **kwargs):
         try:
-            return super().invoke(input, config, **kwargs)
+            # Capped concurrency; only a short Retry-After 429 is retried.
+            return call_with_limits("opencode_go", lambda: super(_OpenCodeGoErrorMixin, self)
+                                    .invoke(input, config, **kwargs))
         except Exception as error:
             classified = classify_opencode_go_error(error, model=self.model_name)
             if classified is error:

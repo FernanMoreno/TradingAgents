@@ -32,7 +32,7 @@ directory.
 | `rating_weights` | Weight per rating (`Buy`, `Overweight`, `Underweight`) |
 | `evidence` | News-evidence rule (below) |
 | `allow_live` | `false` by default; first switch for real money |
-| `concurrency` | Tickers analyzed at once (1–8, default 1). Gate and order sending stay one at a time. Keep 1 until an LLM rate limiter is in place: an OpenCode Go 429 aborts that ticker |
+| `concurrency` | Tickers analyzed at once (1–8, default 1). Gate and order sending stay one at a time. LLM calls are capped per process by `TRADINGAGENTS_LLM_MAX_CONCURRENCY` (default 4) |
 
 ## Daily use
 
@@ -50,6 +50,16 @@ tradingagents exec redteam run [--llm] [--json] [--scenarios DIR]
 Reruns on the same date reuse the same `client_order_id`, so an order is
 never sent twice. The broker, not the agents' memory, is the source of truth
 for holdings.
+
+## Concurrency and OpenCode Go limits
+
+With `concurrency` above 1, several tickers run at once. Every OpenCode Go call
+goes through a per-process cap (`TRADINGAGENTS_LLM_MAX_CONCURRENCY`, default 4).
+A 429 is retried (up to 3 times) only when Go sends a `Retry-After` of 30 s or
+less. Any other 429 means a usage window is exhausted (Go limits are $12 per
+5 hours, $30 per week and $60 per month): the ticker stops with a quota error,
+without a fallback. Start with `concurrency: 2` and watch the audit for
+`ticker_error` quota messages.
 
 ## Approval
 

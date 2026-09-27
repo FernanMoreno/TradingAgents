@@ -60,6 +60,13 @@ class OpenCodeGoMessages(BaseChatModel):
     def _llm_type(self) -> str:
         return "opencode-go-messages"
 
+    def invoke(self, input, config=None, **kwargs):
+        from .concurrency import call_with_limits
+
+        # Same cap and short-429 retry as the Go chat models.
+        return call_with_limits("opencode_go", lambda: super(OpenCodeGoMessages, self)
+                                .invoke(input, config, **kwargs))
+
     def _client(self) -> Any:
         if self.http_client is not None:
             return self.http_client
