@@ -82,6 +82,10 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
             return RunOutcome(None, None, "kill_switch")
         before = broker.snapshot()
         final_state, _signal = graph.propagate(ticker, trade_date, portfolio=portfolio_from_snapshot(before))
+        timing = getattr(graph, "last_llm_timings", None)
+        if timing is not None:
+            # Node names and numbers only; never prompt or response text.
+            audit.append("llm_timings", {"ticker": ticker, "by_node": timing.summary()})
         decision = final_state.get("final_decision_structured")
         if not decision:
             audit.append("decision", {"ticker": ticker, "trade_date": trade_date,

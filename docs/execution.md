@@ -61,6 +61,19 @@ less. Any other 429 means a usage window is exhausted (Go limits are $12 per
 without a fallback. Start with `concurrency: 2` and watch the audit for
 `ticker_error` quota messages.
 
+## Where the time goes
+
+Every analysis records, per graph node, the number of LLM calls, their seconds
+and their input and output tokens (never the prompt text). You find them:
+
+- in `full_states_log_<date>.json` under `llm_timings`;
+- in the audit as an `llm_timings` event per ticker (`exec audit show`).
+
+To try a faster model in one manager, set `TRADINGAGENTS_RESEARCH_MANAGER_LLM`
+or `TRADINGAGENTS_PORTFOLIO_MANAGER_LLM` (for example `glm-5.3-flash`); unset
+keeps the deep model. The portfolio manager decides the order, so compare in
+paper before changing it.
+
 ## Approval
 
 Without `approval_policy.yaml` every order waits for a human (`manual`).

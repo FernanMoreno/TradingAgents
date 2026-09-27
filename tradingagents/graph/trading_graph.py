@@ -47,6 +47,7 @@ from .propagation import Propagator
 from .reflection import Reflector
 from .setup import GraphSetup
 from .signal_processing import SignalProcessor
+from .timing import NodeTimingCallback
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +175,18 @@ class TradingAgentsGraph:
 
         self.deep_thinking_llm = deep_client.get_llm()
         self.quick_thinking_llm = quick_client.get_llm()
+        # Optional per-node models (research/portfolio manager); unset keys
+        # keep the deep model.
+        node_llms = {}
+        for node in ("research_manager", "portfolio_manager"):
+            model = self.config.get(f"{node}_llm")
+            if model:
+                node_llms[node] = create_llm_client(
+                    provider=self.config["llm_provider"], model=model,
+                    base_url=self.config.get("backend_url"), **llm_kwargs,
+                ).get_llm()
+        self.node_llms = node_llms
+        self.last_llm_timings = None
 
         self.memory_log = TradingMemoryLog(self.config)
 
@@ -190,6 +203,7 @@ class TradingAgentsGraph:
             self.deep_thinking_llm,
             self.tool_nodes,
             self.conditional_logic,
+            node_llms=node_llms,
         )
 
         self.propagator = Propagator(
@@ -474,6 +488,8 @@ class TradingAgentsGraph:
             "analysts=" + ",".join(self.selected_analysts),
             f"debate={self.config['max_debate_rounds']}",
             f"risk={self.config['max_risk_discuss_rounds']}",
+            f"rm={self.config.get('research_manager_llm') or '-'}",
+            f"pm={self.config.get('portfolio_manager_llm') or '-'}",
             f"asset={asset_type}",
             # None, an empty book and a changed book are three different runs.
             f"portfolio={portfolio.fingerprint() if portfolio is not None else 'none'}",
@@ -668,7 +684,10 @@ class TradingAgentsGraph:
                    checkpoint_thread_id: str | None = None, portfolio=None):
         """Execute the graph and write the resulting state to disk and memory log."""
         init_agent_state = self.create_run_state(company_name, trade_date, asset_type, portfolio)
-        args = self.propagator.get_graph_args()
+        # Fresh per run: per-node LLM timings, numbers only (no prompt text).
+        timing = NodeTimingCallback()
+        self.last_llm_timings = timing
+        args = self.propagator.get_graph_args(callbacks=[timing])
 
         # Inject the checkpoint thread_id (from checkpoint_scope) so the same
         # ticker+date+graph-shape resumes; a different one starts fresh (#1089).
@@ -743,6 +762,11 @@ class TradingAgentsGraph:
             "investment_plan": final_state["investment_plan"],
             "final_trade_decision": final_state["final_trade_decision"],
         }
+        timing = getattr(self, "last_llm_timings", None)
+        if timing is not None:
+            self.log_states_dict[str(trade_date)]["llm_timings"] = {
+                "calls": timing.calls, "by_node": timing.summary(),
+            }
 
         # Save to file. Reject ticker values that would escape the
         # results directory when joined as a path component.
