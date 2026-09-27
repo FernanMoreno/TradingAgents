@@ -1,5 +1,6 @@
 import logging
 import os
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -197,6 +198,7 @@ def _cache_is_fresh(data_file, curr_date_dt, now) -> bool:
 
 # Frames already loaded in the current run (spec 014). None outside a scope.
 _memo: ContextVar[dict | None] = ContextVar("tradingagents_ohlcv_memo", default=None)
+_memo_lock = threading.RLock()
 
 # Incremental refresh: only a cache this complete and this recent is extended
 # with a short tail download; anything else is fetched in full.
@@ -220,6 +222,21 @@ def ohlcv_scope():
         yield
     finally:
         _memo.reset(token)
+
+
+def run_memo(key, compute):
+    """``(value, lock)`` for ``key`` in the current ``ohlcv_scope``, computed once.
+
+    Unlike ``load_ohlcv`` the value is shared, not copied; callers that mutate
+    it hold the returned lock. Outside a scope it is computed every time.
+    """
+    memo = _memo.get()
+    if memo is None:
+        return compute(), threading.Lock()
+    with _memo_lock:
+        if key not in memo:
+            memo[key] = (compute(), threading.Lock())
+        return memo[key]
 
 
 def load_ohlcv(symbol: str, curr_date: str, fill_gaps: bool = True) -> pd.DataFrame:
