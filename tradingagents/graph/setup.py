@@ -52,6 +52,7 @@ class GraphSetup:
         tool_nodes: dict[str, ToolNode],
         conditional_logic: ConditionalLogic,
         node_llms: dict[str, Any] | None = None,
+        parallel_analysts: bool = False,
     ):
         """Initialize with required components.
 
@@ -61,8 +62,34 @@ class GraphSetup:
         self.quick_thinking_llm = quick_thinking_llm
         self.deep_thinking_llm = deep_thinking_llm
         self.node_llms = node_llms or {}
+        self.parallel_analysts = parallel_analysts
         self.tool_nodes = tool_nodes
         self.conditional_logic = conditional_logic
+
+    def _analyst_branch(self, spec, analyst_factories):
+        """One analyst's tool loop as a node that returns only its report.
+
+        The loop runs in its own subgraph, so its messages stay private and
+        parallel branches never write the same state channel.
+        """
+        sub = StateGraph(AgentState)
+        sub.add_node(spec.agent_node, analyst_factories[spec.key]())
+        sub.add_node(spec.tool_node, self.tool_nodes[spec.key])
+        sub.add_edge(START, spec.agent_node)
+        sub.add_conditional_edges(
+            spec.agent_node,
+            getattr(self.conditional_logic, f"should_continue_{spec.key}"),
+            {spec.tool_node: spec.tool_node, spec.clear_node: END},
+        )
+        sub.add_edge(spec.tool_node, spec.agent_node)
+        compiled = sub.compile()
+        report_key = spec.report_key
+
+        def run_branch(state, config):
+            out = compiled.invoke(state, config)
+            return {report_key: out.get(report_key, "")}
+
+        return run_branch
 
     def setup_graph(
         self, selected_analysts=("market", "social", "news", "fundamentals")
@@ -102,8 +129,14 @@ class GraphSetup:
         # Create workflow
         workflow = StateGraph(AgentState)
 
+        if self.parallel_analysts:
+            # The analysts do not read each other: run them at once, each in an
+            # isolated subgraph, and join before the debate.
+            for spec in plan.specs:
+                workflow.add_node(spec.agent_node, self._analyst_branch(spec, analyst_factories))
+
         # Add analyst nodes to the graph
-        for spec in plan.specs:
+        for spec in plan.specs if not self.parallel_analysts else ():
             workflow.add_node(spec.agent_node, analyst_factories[spec.key]())
             workflow.add_node(spec.clear_node, create_msg_delete())
             workflow.add_node(spec.tool_node, self.tool_nodes[spec.key])
@@ -120,10 +153,16 @@ class GraphSetup:
 
         # Define edges
         # Start with the first analyst
-        workflow.add_edge(START, plan.specs[0].agent_node)
+        if self.parallel_analysts:
+            for spec in plan.specs:
+                workflow.add_edge(START, spec.agent_node)
+            # The debate waits for every analyst branch.
+            workflow.add_edge([spec.agent_node for spec in plan.specs], "Bull Researcher")
+        else:
+            workflow.add_edge(START, plan.specs[0].agent_node)
 
         # Connect analysts in sequence
-        for i, spec in enumerate(plan.specs):
+        for i, spec in enumerate(plan.specs if not self.parallel_analysts else ()):
             current_analyst = spec.agent_node
             current_tools = spec.tool_node
             current_clear = spec.clear_node
