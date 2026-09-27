@@ -6,6 +6,7 @@ import pandas as pd
 import yfinance as yf
 from dateutil.relativedelta import relativedelta
 
+from .daily_cache import daily_frame, daily_json
 from .date_window import withhold_live_profile
 from .errors import VendorError, VendorRateLimitError
 from .stockstats_utils import (
@@ -291,8 +292,10 @@ def get_fundamentals(
         return withheld
 
     try:
-        ticker_obj = yf.Ticker(canonical)
-        info = yf_retry(lambda: ticker_obj.info)
+        # A stub dict (one key) is what Yahoo returns for unknown symbols: not cached.
+        info = daily_json("yf_info", (canonical,),
+                          lambda: yf_retry(lambda: yf.Ticker(canonical).info),
+                          keep=lambda value: bool(value) and len(value) > 1)
 
         if not info:
             raise_for_empty(ticker, canonical, "fundamentals")
@@ -348,6 +351,13 @@ def get_fundamentals(
         raise NoMarketDataError(ticker, canonical, f"fundamentals unavailable: {e}") from e
 
 
+def _daily_statement(canonical: str, attr: str) -> pd.DataFrame:
+    """A financial statement once per day; period-end columns come back as dates."""
+    return daily_frame("yf_statements", (canonical, attr),
+                       lambda: yf_retry(lambda: getattr(yf.Ticker(canonical), attr)),
+                       date_columns=True)
+
+
 def get_balance_sheet(
     ticker: Annotated[str, "ticker symbol of the company"],
     freq: Annotated[str, "frequency of data: 'annual' or 'quarterly'"] = "quarterly",
@@ -356,12 +366,8 @@ def get_balance_sheet(
     """Get balance sheet data from yfinance."""
     canonical = normalize_symbol(ticker)
     try:
-        ticker_obj = yf.Ticker(canonical)
-
-        if freq.lower() == "quarterly":
-            data = yf_retry(lambda: ticker_obj.quarterly_balance_sheet)
-        else:
-            data = yf_retry(lambda: ticker_obj.balance_sheet)
+        attr = "quarterly_balance_sheet" if freq.lower() == "quarterly" else "balance_sheet"
+        data = _daily_statement(canonical, attr)
 
         data = filter_financials_by_date(data, curr_date)
 
@@ -392,12 +398,8 @@ def get_cashflow(
     """Get cash flow data from yfinance."""
     canonical = normalize_symbol(ticker)
     try:
-        ticker_obj = yf.Ticker(canonical)
-
-        if freq.lower() == "quarterly":
-            data = yf_retry(lambda: ticker_obj.quarterly_cashflow)
-        else:
-            data = yf_retry(lambda: ticker_obj.cashflow)
+        attr = "quarterly_cashflow" if freq.lower() == "quarterly" else "cashflow"
+        data = _daily_statement(canonical, attr)
 
         data = filter_financials_by_date(data, curr_date)
 
@@ -428,12 +430,8 @@ def get_income_statement(
     """Get income statement data from yfinance."""
     canonical = normalize_symbol(ticker)
     try:
-        ticker_obj = yf.Ticker(canonical)
-
-        if freq.lower() == "quarterly":
-            data = yf_retry(lambda: ticker_obj.quarterly_income_stmt)
-        else:
-            data = yf_retry(lambda: ticker_obj.income_stmt)
+        attr = "quarterly_income_stmt" if freq.lower() == "quarterly" else "income_stmt"
+        data = _daily_statement(canonical, attr)
 
         data = filter_financials_by_date(data, curr_date)
 
@@ -485,8 +483,9 @@ def get_insider_transactions(
     """Get insider transactions data from yfinance."""
     canonical = normalize_symbol(ticker)
     try:
-        ticker_obj = yf.Ticker(canonical)
-        data = yf_retry(lambda: ticker_obj.insider_transactions)
+        data = daily_frame("yf_insiders", (canonical,),
+                           lambda: yf_retry(lambda: yf.Ticker(canonical).insider_transactions),
+                           parse_dates=["Start Date"])
 
         # Empty is normal here (many valid symbols have no insider filings),
         # so report it plainly rather than treating the symbol as invalid.
