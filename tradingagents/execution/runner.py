@@ -99,6 +99,9 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
     if timing is not None:
         # Node names and numbers only; never prompt or response text.
         audit.append("llm_timings", {"ticker": ticker, "by_node": timing.summary()})
+    fallbacks = getattr(graph, "last_structured_fallbacks", None)
+    if fallbacks:
+        audit.append("structured_fallbacks", {"ticker": ticker, "by_agent": dict(fallbacks)})
     decision = final_state.get("final_decision_structured")
     if not decision:
         audit.append("decision", {"ticker": ticker, "trade_date": trade_date,
