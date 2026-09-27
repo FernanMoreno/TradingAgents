@@ -75,6 +75,15 @@ or `TRADINGAGENTS_PORTFOLIO_MANAGER_LLM` (for example `glm-5.3-flash`); unset
 keeps the deep model. The portfolio manager decides the order, so compare in
 paper before changing it.
 
+## Data freshness
+
+Within one ticker's analysis, prices and news are loaded once and reused; the
+next analysis fetches them again (today's price bar refreshes every 15 min).
+Fundamentals are cached on disk by how fast each type changes: the company
+profile for 15 minutes (market cap, P/E and averages move with the price),
+insider transactions for 1 hour, financial statements for 24 hours. Set
+`TRADINGAGENTS_FUNDAMENTALS_CACHE=off` to always ask Yahoo.
+
 ## Approval
 
 Without `approval_policy.yaml` every order waits for a human (`manual`).

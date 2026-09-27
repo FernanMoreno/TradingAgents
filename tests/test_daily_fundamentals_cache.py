@@ -13,12 +13,17 @@ from tradingagents.dataflows.symbol_utils import NoMarketDataError
 
 @pytest.fixture()
 def cache_dir(tmp_path, monkeypatch):
-    monkeypatch.setattr(daily_cache, "get_config", lambda: {"data_cache_dir": str(tmp_path)})
+    monkeypatch.setattr(daily_cache, "get_config",
+                        lambda: {"data_cache_dir": str(tmp_path), "fundamentals_cache": True})
     return tmp_path
 
 
 def _today(monkeypatch, day):
-    monkeypatch.setattr(daily_cache, "_today", lambda: day)
+    """Move the cache clock to noon of ``day``."""
+    import datetime as _dt
+
+    moment = _dt.datetime.fromisoformat(day).replace(hour=12).timestamp()
+    monkeypatch.setattr(daily_cache, "_now", lambda: moment)
 
 
 # --- helpers ----------------------------------------------------------------------------------
@@ -29,37 +34,37 @@ def test_json_hit_skips_compute_and_new_day_recomputes(cache_dir, monkeypatch):
     calls = []
     _today(monkeypatch, "2026-09-28")
     compute = lambda: calls.append(1) or {"a": 1.5, "b": None}  # noqa: E731
-    assert daily_cache.daily_json("ns", ("X",), compute) == {"a": 1.5, "b": None}
-    assert daily_cache.daily_json("ns", ("X",), compute) == {"a": 1.5, "b": None}
+    assert daily_cache.cached_json("ns", ("X",), compute, ttl=86400) == {"a": 1.5, "b": None}
+    assert daily_cache.cached_json("ns", ("X",), compute, ttl=86400) == {"a": 1.5, "b": None}
     assert len(calls) == 1
     _today(monkeypatch, "2026-09-29")
-    daily_cache.daily_json("ns", ("X",), compute)
+    daily_cache.cached_json("ns", ("X",), compute, ttl=86400)
     assert len(calls) == 2
-    assert len(list((cache_dir / "ns").glob("*.json"))) == 1   # yesterday pruned
+    assert len(list((cache_dir / "ns").glob("*.json"))) == 1   # one file per key
 
 
 @pytest.mark.unit
 def test_empty_or_failed_results_are_not_stored(cache_dir, monkeypatch):
     _today(monkeypatch, "2026-09-28")
     calls = []
-    daily_cache.daily_json("ns", ("X",), lambda: calls.append(1) or {})
-    daily_cache.daily_json("ns", ("X",), lambda: calls.append(1) or {})
+    daily_cache.cached_json("ns", ("X",), lambda: calls.append(1) or {}, ttl=86400)
+    daily_cache.cached_json("ns", ("X",), lambda: calls.append(1) or {}, ttl=86400)
     assert len(calls) == 2
     with pytest.raises(RuntimeError):
-        daily_cache.daily_json("ns", ("Y",), lambda: (_ for _ in ()).throw(RuntimeError("down")))
+        daily_cache.cached_json("ns", ("Y",), lambda: (_ for _ in ()).throw(RuntimeError("down")), ttl=86400)
     frames = []
-    daily_cache.daily_frame("ns2", ("X",), lambda: frames.append(1) or pd.DataFrame())
-    daily_cache.daily_frame("ns2", ("X",), lambda: frames.append(1) or pd.DataFrame())
+    daily_cache.cached_frame("ns2", ("X",), lambda: frames.append(1) or pd.DataFrame(), ttl=86400)
+    daily_cache.cached_frame("ns2", ("X",), lambda: frames.append(1) or pd.DataFrame(), ttl=86400)
     assert len(frames) == 2
 
 
 @pytest.mark.unit
 def test_corrupt_file_is_a_miss(cache_dir, monkeypatch):
     _today(monkeypatch, "2026-09-28")
-    daily_cache.daily_json("ns", ("X",), lambda: {"a": 1})
+    daily_cache.cached_json("ns", ("X",), lambda: {"a": 1}, ttl=86400)
     [f] = list((cache_dir / "ns").glob("*.json"))
     f.write_text("{not json", encoding="utf-8")
-    assert daily_cache.daily_json("ns", ("X",), lambda: {"a": 2}) == {"a": 2}
+    assert daily_cache.cached_json("ns", ("X",), lambda: {"a": 2}, ttl=86400) == {"a": 2}
 
 
 # --- y_finance functions ------------------------------------------------------------------------
