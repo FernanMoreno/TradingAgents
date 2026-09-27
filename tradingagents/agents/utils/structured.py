@@ -20,10 +20,13 @@ all three agents log the same warnings when fallback fires.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +43,86 @@ NO_EXTERNAL_TOOLS = (
 )
 
 
-def bind_structured(llm: Any, schema: type[T], agent_name: str) -> Any | None:
-    """Return ``llm.with_structured_output(schema)`` or ``None`` if unsupported.
+_fallbacks: ContextVar[dict | None] = ContextVar("tradingagents_structured_fallbacks", default=None)
 
-    Logs a warning when the binding fails so the user understands the agent
+_FENCED = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+@contextmanager
+def structured_fallback_scope():
+    """Count free-text fallbacks per agent inside the block (names and counts only)."""
+    counts: dict[str, int] = {}
+    token = _fallbacks.set(counts)
+    try:
+        yield counts
+    finally:
+        _fallbacks.reset(token)
+
+
+def _record_fallback(agent_name: str) -> None:
+    counts = _fallbacks.get()
+    if counts is not None:
+        counts[agent_name] = counts.get(agent_name, 0) + 1
+
+
+def salvage(schema: type[T] | None, reply: Any) -> T | None:
+    """A ``schema`` instance from JSON found in a plain reply, or None.
+
+    Tries the whole text, fenced ```json blocks, then the widest ``{...}`` span.
+    Only a candidate that validates against the schema counts: missing or
+    malformed fields are never filled in.
+    """
+    if not (isinstance(schema, type) and issubclass(schema, BaseModel)) or reply is None:
+        return None
+    text = getattr(reply, "content", reply)
+    if not isinstance(text, str):
+        return None
+    candidates = [text.strip(), *_FENCED.findall(text)]
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        candidates.append(text[start:end + 1])
+    for candidate in candidates:
+        try:
+            return schema.model_validate_json(candidate)
+        except (ValidationError, ValueError):
+            continue
+    return None
+
+
+class StructuredCall:
+    """A structured-output runnable that can recover a model from the raw reply.
+
+    With ``raw`` the runnable returns LangChain's ``include_raw`` dict; when the
+    model answered in text instead of calling the schema tool, JSON in that text
+    is validated against the schema before the call is treated as a miss.
+    """
+
+    def __init__(self, runnable: Any, schema: type[BaseModel], raw: bool):
+        self.runnable, self.schema, self.raw = runnable, schema, raw
+
+    def invoke(self, prompt: Any) -> Any:
+        out = self.runnable.invoke(prompt)
+        if not self.raw or not isinstance(out, dict) or "raw" not in out:
+            return out
+        parsed = out.get("parsed") or salvage(self.schema, out.get("raw"))
+        if parsed is None:
+            raise ValueError(f"structured output unparseable: {out.get('parsing_error')}")
+        return parsed
+
+
+def bind_structured(llm: Any, schema: type[T], agent_name: str) -> Any | None:
+    """Bind ``schema`` as structured output, or return ``None`` if unsupported.
+
+    Asks for the raw reply too (``include_raw``) so a plain-text answer holding
+    valid JSON is not thrown away; adapters without ``include_raw`` bind as
+    before. Logs a warning when binding fails so the user understands the agent
     will use free-text generation for every call instead of one-shot fallback.
     """
     try:
-        return llm.with_structured_output(schema)
+        try:
+            return StructuredCall(llm.with_structured_output(schema, include_raw=True), schema, True)
+        except (NotImplementedError, TypeError):
+            return StructuredCall(llm.with_structured_output(schema), schema, False)
     except (NotImplementedError, AttributeError) as exc:
         logger.warning(
             "%s: provider does not support with_structured_output (%s); "
@@ -102,6 +177,12 @@ def invoke_structured_with_result(
                 "%s: structured-output invocation failed (%s); retrying once as free text",
                 agent_name, exc,
             )
+            _record_fallback(agent_name)
 
     response = plain_llm.invoke(prompt)
+    # The retry may still carry the decision as JSON; keep it structured if so.
+    schema = structured_llm.schema if isinstance(structured_llm, StructuredCall) else None
+    model = salvage(schema, response)
+    if model is not None:
+        return render(model), model
     return response.content, None

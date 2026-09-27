@@ -30,6 +30,7 @@ from tradingagents.agents.utils.agent_utils import (
     resolve_instrument_identity,
 )
 from tradingagents.agents.utils.memory import TradingMemoryLog
+from tradingagents.agents.utils.structured import structured_fallback_scope
 from tradingagents.dataflows.config import run_config, set_config
 from tradingagents.dataflows.stockstats_utils import ohlcv_scope
 from tradingagents.dataflows.utils import get_current_date, safe_ticker_component
@@ -188,6 +189,7 @@ class TradingAgentsGraph:
                 ).get_llm()
         self.node_llms = node_llms
         self.last_llm_timings = None
+        self.last_structured_fallbacks = {}
 
         self.memory_log = TradingMemoryLog(self.config)
 
@@ -697,27 +699,30 @@ class TradingAgentsGraph:
 
         # None resumes an existing checkpoint; init_agent_state starts fresh (#1249).
         graph_input = self.checkpoint_input(init_agent_state)
-        if self.debug:
-            trace = []
-            last_printed = None
-            for chunk in self.graph.stream(graph_input, **args):
-                if chunk["messages"]:
-                    msg = chunk["messages"][-1]
-                    # Nodes after the trader don't append to messages, so the
-                    # same trailing message repeats across chunks. Print it only
-                    # when it changes (#1027); the trace/state merge is unchanged.
-                    signature = (type(msg).__name__, getattr(msg, "content", None))
-                    if signature != last_printed:
-                        msg.pretty_print()
-                        last_printed = signature
-                    trace.append(chunk)
-            # Streamed chunks are per-node deltas. Merge them so the returned
-            # state matches what graph.invoke() yields in the non-debug path.
-            final_state = {}
-            for chunk in trace:
-                final_state.update(chunk)
-        else:
-            final_state = self.graph.invoke(graph_input, **args)
+        # Counts structured-output fallbacks per agent (names and numbers only).
+        with structured_fallback_scope() as fallbacks:
+            if self.debug:
+                trace = []
+                last_printed = None
+                for chunk in self.graph.stream(graph_input, **args):
+                    if chunk["messages"]:
+                        msg = chunk["messages"][-1]
+                        # Nodes after the trader don't append to messages, so the
+                        # same trailing message repeats across chunks. Print it only
+                        # when it changes (#1027); the trace/state merge is unchanged.
+                        signature = (type(msg).__name__, getattr(msg, "content", None))
+                        if signature != last_printed:
+                            msg.pretty_print()
+                            last_printed = signature
+                        trace.append(chunk)
+                # Streamed chunks are per-node deltas. Merge them so the returned
+                # state matches what graph.invoke() yields in the non-debug path.
+                final_state = {}
+                for chunk in trace:
+                    final_state.update(chunk)
+            else:
+                final_state = self.graph.invoke(graph_input, **args)
+        self.last_structured_fallbacks = fallbacks
 
         # Store current state for reflection.
         self.curr_state = final_state
@@ -768,6 +773,9 @@ class TradingAgentsGraph:
             self.log_states_dict[str(trade_date)]["llm_timings"] = {
                 "calls": timing.calls, "by_node": timing.summary(),
             }
+        fallbacks = getattr(self, "last_structured_fallbacks", None)
+        if fallbacks:
+            self.log_states_dict[str(trade_date)]["structured_fallbacks"] = dict(fallbacks)
 
         # Save to file. Reject ticker values that would escape the
         # results directory when joined as a path component.
