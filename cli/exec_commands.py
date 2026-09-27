@@ -5,6 +5,7 @@ Exit codes: 0 ok, 2 bad arguments, 3 execution disabled (config, mode, kill swit
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Annotated
@@ -305,9 +306,9 @@ def run(
 
     from tradingagents.dataflows.utils import get_current_date
     from tradingagents.default_config import DEFAULT_CONFIG
+    from tradingagents.execution import schedule
     from tradingagents.execution.pending import process_pending
-    from tradingagents.execution.runner import run_ticker
-    from tradingagents.execution.schedule import run_universe
+    from tradingagents.execution.runner import LEASE_TTL_SECONDS, run_ticker
 
     broker = _broker(live)
     audit = AuditLog(store)
@@ -326,20 +327,29 @@ def run(
     kwargs = {"config": DEFAULT_CONFIG.copy()}
     if analysts:
         kwargs["selected_analysts"] = [a.strip().lower() for a in analysts.split(",") if a.strip()]
-    graph = TradingAgentsGraph(**kwargs)
     trade_date = date or get_current_date()
     # Deterministic per date: rerunning the same day yields the same
     # client_order_id, so an already-sent order is never sent twice.
     run_id = f"exec-{trade_date}"
-    evidence_fn = _evidence_fn(graph, config) if config.evidence.enabled else None
+    # Terminal prompts cannot be answered from several threads at once.
+    workers = 1 if confirm else min(config.concurrency, len(names))
+    if confirm and config.concurrency > 1:
+        console.print("--confirm asks in this terminal, so tickers run one at a time.")
 
-    def run_one(ticker: str):
-        outcome = run_ticker(graph, ticker, trade_date, config, broker, store, audit,
-                             run_id=run_id, reference_price=_reference_price,
-                             evidence_fn=evidence_fn, approval=policies.current(),
-                             notify=notifier, live_enabled=live)
-        _report(ticker, outcome)
-        return outcome
+    def make_run_one(hold_lease: bool = True):
+        """A per-ticker runner with its own graph: graphs are not thread-safe."""
+        graph = TradingAgentsGraph(**kwargs)
+        evidence_fn = _evidence_fn(graph, config) if config.evidence.enabled else None
+
+        def run_one(ticker: str):
+            outcome = run_ticker(graph, ticker, trade_date, config, broker, store, audit,
+                                 run_id=run_id, reference_price=_reference_price,
+                                 evidence_fn=evidence_fn, approval=policies.current(),
+                                 notify=notifier, live_enabled=live, hold_lease=hold_lease)
+            _report(ticker, outcome)
+            return outcome
+
+        return run_one
 
     def _report(ticker, outcome):
         qty = outcome.intent.qty if outcome.intent else "-"
@@ -355,7 +365,20 @@ def run(
                 console.print(line)
 
     # The market was already checked above when --skip-if-closed was given.
-    summary = run_universe(names, run_one, market_open=None, audit=audit)
+    if workers <= 1:
+        summary = schedule.run_universe(names, make_run_one(), market_open=None, audit=audit)
+    else:
+        # One lease for the whole universe: a worker finishing early must not
+        # free it while the others are still trading.
+        ttl = LEASE_TTL_SECONDS * math.ceil(len(names) / workers)
+        if not store.acquire_lease(run_id, ttl):
+            console.print("[red]Another execution run holds the lease; nothing was run.[/red]")
+            raise typer.Exit(code=DISABLED)
+        try:
+            summary = schedule.run_universe_parallel(
+                names, lambda: make_run_one(hold_lease=False), workers, None, audit)
+        finally:
+            store.release_lease(run_id)
     for ticker, message in summary.errors:
         console.print(f"[yellow]{ticker}: failed ({message}); the other tickers ran.[/yellow]")
 

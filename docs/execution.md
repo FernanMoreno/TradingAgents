@@ -32,6 +32,7 @@ directory.
 | `rating_weights` | Weight per rating (`Buy`, `Overweight`, `Underweight`) |
 | `evidence` | News-evidence rule (below) |
 | `allow_live` | `false` by default; first switch for real money |
+| `concurrency` | Tickers analyzed at once (1–8, default 1). Gate and order sending stay one at a time. Keep 1 until an LLM rate limiter is in place: an OpenCode Go 429 aborts that ticker |
 
 ## Daily use
 

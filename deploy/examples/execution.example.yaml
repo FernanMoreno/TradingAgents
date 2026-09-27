@@ -25,6 +25,10 @@ rating_weights:
   Overweight: <0-1>
   Underweight: <0-1>
 
+# Tickers analyzed at once (1-8). The risk gate and order sending always run one
+# at a time. Keep 1 until an LLM rate limiter exists: a provider 429 aborts a ticker.
+concurrency: 1
+
 # Optional. Evidence needed for NEW exposure (buys); sells are never blocked.
 # A buy is "strong" only if an event in its direction is corroborated (a
 # company/regulator release, or N independent outlets) and the market moved
