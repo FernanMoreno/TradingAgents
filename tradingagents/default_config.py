@@ -116,10 +116,11 @@ DEFAULT_CONFIG = _apply_env_overrides({
     "llm_max_retries": None,
     # Concurrent LLM calls per provider in one process (OpenCode Go only for now).
     "llm_max_concurrency": 4,
-    # Seconds one LLM request may take before it is abandoned (and retried once
-    # for OpenCode Go). SDK defaults are 600 s, which let a stalled response
-    # hold a ticker for 10 minutes; measured calls take up to ~240 s.
-    "llm_timeout": 300.0,
+    # Seconds one (non-streamed) LLM request may take before it is abandoned
+    # and retried once. It bounds the whole response, so it must exceed the
+    # longest legitimate generation: reasoning models write up to ~16k tokens
+    # at ~65 tokens/s (~4 min measured); 300 s cut healthy calls in a real run.
+    "llm_timeout": 900.0,
     # Optional per-node models; None uses deep_think_llm for these managers.
     "research_manager_llm": None,
     "portfolio_manager_llm": None,
