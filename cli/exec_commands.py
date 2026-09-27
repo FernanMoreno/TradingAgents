@@ -351,6 +351,9 @@ def run(
     policies = _policies()
     _client, notifier = _telegram(policies.current)
     kwargs = {"config": DEFAULT_CONFIG.copy()}
+    # The analysts are independent: run them at once unless the operator chose.
+    if not os.environ.get("TRADINGAGENTS_PARALLEL_ANALYSTS"):
+        kwargs["config"]["parallel_analysts"] = True
     if analysts:
         kwargs["selected_analysts"] = [a.strip().lower() for a in analysts.split(",") if a.strip()]
     trade_date = date or get_current_date()

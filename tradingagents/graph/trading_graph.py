@@ -209,6 +209,7 @@ class TradingAgentsGraph:
             self.tool_nodes,
             self.conditional_logic,
             node_llms=node_llms,
+            parallel_analysts=bool(self.config.get("parallel_analysts", False)),
         )
 
         self.propagator = Propagator(
@@ -519,6 +520,7 @@ class TradingAgentsGraph:
             f"risk={self.config['max_risk_discuss_rounds']}",
             f"rm={self.config.get('research_manager_llm') or '-'}",
             f"pm={self.config.get('portfolio_manager_llm') or '-'}",
+            f"parallel={bool(self.config.get('parallel_analysts', False))}",
             f"asset={asset_type}",
             # None, an empty book and a changed book are three different runs.
             f"portfolio={portfolio.fingerprint() if portfolio is not None else 'none'}",

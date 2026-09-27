@@ -166,7 +166,7 @@ def test_graph_builds_clients_only_for_configured_node_models(monkeypatch):
     class StopSetup(Exception):
         pass
 
-    def fake_setup(quick, deep, tools, logic, node_llms=None):
+    def fake_setup(quick, deep, tools, logic, node_llms=None, **_kwargs):
         captured.update(node_llms or {})
         raise StopSetup
 

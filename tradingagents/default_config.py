@@ -21,6 +21,7 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_LLM_MAX_RETRIES":      "llm_max_retries",
     "TRADINGAGENTS_LLM_MAX_CONCURRENCY":  "llm_max_concurrency",
     "TRADINGAGENTS_LLM_TIMEOUT":          "llm_timeout",
+    "TRADINGAGENTS_PARALLEL_ANALYSTS":    "parallel_analysts",
     "TRADINGAGENTS_RESEARCH_MANAGER_LLM": "research_manager_llm",
     "TRADINGAGENTS_PORTFOLIO_MANAGER_LLM": "portfolio_manager_llm",
     "TRADINGAGENTS_RESOLVE_PENDING_ON_RUN": "resolve_pending_on_run",
@@ -121,6 +122,10 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # longest legitimate generation: reasoning models write up to ~16k tokens
     # at ~65 tokens/s (~4 min measured); 300 s cut healthy calls in a real run.
     "llm_timeout": 900.0,
+    # Run the (independent) analysts at once. Off for the library and the
+    # interactive CLI, whose live view follows the sequential order; `exec run`
+    # turns it on unless TRADINGAGENTS_PARALLEL_ANALYSTS is set.
+    "parallel_analysts": False,
     # Optional per-node models; None uses deep_think_llm for these managers.
     "research_manager_llm": None,
     "portfolio_manager_llm": None,

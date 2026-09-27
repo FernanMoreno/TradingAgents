@@ -68,6 +68,14 @@ healthy call in a real run). A request that times
 out, usually a stalled connection, is retried once. Without this limit the SDK
 waited 600 s and then failed the ticker.
 
+## Parallel analysts
+
+`exec run` runs the four analysts (market, sentiment, news, fundamentals) at
+once, because none of them reads another's output; the debate starts when all
+four have reported. The debates stay sequential: each participant answers the
+previous one. Set `TRADINGAGENTS_PARALLEL_ANALYSTS=false` to run them one by
+one (the library and the interactive CLI do that by default).
+
 ## Where the time goes
 
 Every analysis records, per graph node, the number of LLM calls, their seconds
