@@ -82,21 +82,42 @@ def transient_retry_after(error: BaseException, max_wait: float = MAX_TRANSIENT_
     return None
 
 
+def is_timeout(error: BaseException) -> bool:
+    """True when ``error`` or its cause is a request timeout (a stalled response)."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, TimeoutError) or type(error).__name__ in {
+                "APITimeoutError", "ReadTimeout", "WriteTimeout", "ConnectTimeout",
+                "PoolTimeout", "TimeoutException"}:
+            return True
+        error = error.__cause__
+    return False
+
+
 def call_with_limits(provider: str, call: Callable[[], T], *, retries: int = 3,
                      sleep: Callable[[float], None] | None = None) -> T:
     """Run ``call`` inside the provider's slot, retrying short 429s up to ``retries`` times.
 
-    The wait happens outside the slot so a backing-off call never blocks others.
+    A timed-out call (a stalled response) is retried once. Waits happen outside
+    the slot so a backing-off call never blocks others.
     """
     pause = sleep or time.sleep
     attempt = 0
+    timeout_retried = False
     while True:
         with provider_slot(provider):
             try:
                 return call()
             except Exception as error:
-                wait = transient_retry_after(error)
-                if wait is None or attempt >= retries:
-                    raise
+                if is_timeout(error) and not timeout_retried:
+                    timeout_retried = True
+                    wait = None
+                else:
+                    wait = transient_retry_after(error)
+                    if wait is None or attempt >= retries:
+                        raise
+        if wait is None:
+            continue  # timeout: retry at once, outside the slot we just released
         attempt += 1
         pause(wait + random.uniform(0, 0.5))
