@@ -45,6 +45,7 @@ tradingagents exec kill on --reason "..." | off | status
 tradingagents exec audit show | verify
 tradingagents exec policy show | set mode=rules
 tradingagents exec redteam run [--llm] [--json] [--scenarios DIR]
+tradingagents exec reflect                       # settle past decisions after the close
 ```
 
 Reruns on the same date reuse the same `client_order_id`, so an order is

@@ -208,6 +208,32 @@ def audit_show(intent: str = typer.Option(None, "--intent", help="Only this inte
         console.print(f"{event['seq']:>5}  {event['type']:<15} {event['intent_id'] or '-':<22} {event['payload']}")
 
 
+@exec_app.command("reflect")
+def reflect():
+    """Settle past decisions (LLM reflections) for the universe; run after the close."""
+    try:
+        config = load_execution_config(_home() / "execution.yaml")
+    except ExecutionDisabled as exc:
+        console.print(f"[red]Execution disabled:[/red] {exc}")
+        raise typer.Exit(code=DISABLED) from None
+    from tradingagents.default_config import DEFAULT_CONFIG
+    from tradingagents.graph.trading_graph import TradingAgentsGraph
+
+    graph = TradingAgentsGraph(config=DEFAULT_CONFIG.copy())
+    universe = set(config.universe)
+
+    def pending() -> int:
+        return sum(1 for e in graph.memory_log.get_pending_entries() if e["ticker"] in universe)
+
+    before = pending()
+    for ticker in config.universe:
+        graph.settle_pending(ticker)
+    after = pending()
+    AuditLog(_store()).append("reflections", {"resolved": before - after, "pending": after,
+                                              "tickers": len(config.universe)})
+    console.print(f"Reflections: {before - after} resolved, {after} still pending.")
+
+
 @redteam_app.command("run")
 def redteam_run(
     llm: bool = typer.Option(False, "--llm", help="Use the real quarantine LLM instead of keywords"),

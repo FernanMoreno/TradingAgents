@@ -1,0 +1,10 @@
+[Unit]
+Description=Settle TradingAgents decisions 30 minutes after the US market closes
+
+[Timer]
+# 16:30 New York time, Monday to Friday.
+OnCalendar=Mon..Fri *-*-* 16:30:00 America/New_York
+Persistent=false
+
+[Install]
+WantedBy=timers.target
