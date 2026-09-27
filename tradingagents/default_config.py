@@ -23,6 +23,7 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_RESEARCH_MANAGER_LLM": "research_manager_llm",
     "TRADINGAGENTS_PORTFOLIO_MANAGER_LLM": "portfolio_manager_llm",
     "TRADINGAGENTS_RESOLVE_PENDING_ON_RUN": "resolve_pending_on_run",
+    "TRADINGAGENTS_SOCIAL_MAX_RETRY_WAIT": "social_max_retry_wait",
     "TRADINGAGENTS_MAX_TOKENS":           "max_tokens",
     # Provider-specific reasoning/thinking knobs (None = each provider's own
     # default). Settable here for non-interactive runs; the CLI also offers an
@@ -118,6 +119,9 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # Settle earlier decisions (LLM reflections) at the start of each run.
     # Set False when `exec reflect` runs on its own schedule after the close.
     "resolve_pending_on_run": True,
+    # Longest wait (s) after a social-feed 429 before skipping that feed.
+    # None keeps the measured Reddit backoff (~60 s, #1295); set e.g. 5 to skip sooner.
+    "social_max_retry_wait": None,
     # Cap on output tokens forwarded to every provider chat client. None leaves
     # each provider at its own default. Set it to bound a model that emits
     # unbounded reasoning/output and hangs or trips a gateway idle timeout

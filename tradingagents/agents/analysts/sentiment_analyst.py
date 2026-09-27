@@ -28,6 +28,8 @@ See: https://github.com/TauricResearch/TradingAgents/issues/557
 See: https://github.com/TauricResearch/TradingAgents/issues/796
 """
 
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 from langchain_core.messages import AIMessage
@@ -71,6 +73,48 @@ def social_block(ticker: str, source: str, raw: str) -> str:
     return render_events(f"{ticker} {source}", events, failed)
 
 
+def social_blocks(ticker: str, stocktwits_raw: str, reddit_raw: str) -> tuple[str, str]:
+    """``social_block`` for both feeds with a single quarantine extraction.
+
+    Each post keeps its source as ``publisher``, so one extractor call covers
+    StockTwits and Reddit and the events are split back per source.
+    """
+    extractor = active_extractor()
+    feeds = {"StockTwits": stocktwits_raw, "Reddit": reddit_raw}
+    usable = {name: raw for name, raw in feeds.items()
+              if raw and not raw.lstrip().startswith("<")}
+    if extractor is None or not usable:
+        return stocktwits_raw, reddit_raw
+    items = [NewsItem(title=line.strip()[:300], publisher=name)
+             for name, raw in usable.items() for line in raw.splitlines() if line.strip()]
+    events, failed = extractor.extract(ticker, items)
+    rendered = {
+        name: render_events(f"{ticker} {name}", [e for e in events if e.publisher == name], failed)
+        for name in usable
+    }
+    return rendered.get("StockTwits", stocktwits_raw), rendered.get("Reddit", reddit_raw)
+
+
+def prefetch_sources(ticker: str, start_date: str, end_date: str) -> tuple[str, str, str]:
+    """News, StockTwits and Reddit fetched at once; each degrades to a marker string.
+
+    Contexts are copied here, in the calling thread, so every fetch sees the
+    run config, the quarantine extractor and the run caches.
+    """
+    fetches = [
+        lambda: get_news.func(ticker, start_date, end_date),
+        # Pass the analysis window so a historical run trims social posts to it
+        # instead of leaking today's chatter into a backtest (#1220).
+        lambda: fetch_stocktwits_messages(ticker, limit=30, start_date=start_date, end_date=end_date),
+        lambda: fetch_reddit_posts(ticker, start_date=start_date, end_date=end_date),
+    ]
+    contexts = [contextvars.copy_context() for _ in fetches]
+    with ThreadPoolExecutor(max_workers=len(fetches), thread_name_prefix="sentiment") as pool:
+        futures = [pool.submit(ctx.run, fetch) for ctx, fetch in zip(contexts, fetches, strict=True)]
+        news, stocktwits, reddit_posts = (f.result() for f in futures)
+    return news, stocktwits, reddit_posts
+
+
 def create_sentiment_analyst(llm):
     """Create a sentiment analyst node for the trading graph.
 
@@ -90,15 +134,8 @@ def create_sentiment_analyst(llm):
         # Pre-fetch all three sources. Each fetcher degrades gracefully and
         # returns a string (no exceptions surface from here), so the LLM
         # always sees something — either real data or a clear placeholder.
-        news_block = get_news.func(ticker, start_date, end_date)
-        # Pass the analysis window so a historical run trims social posts to it
-        # instead of leaking today's chatter into a backtest (#1220).
-        stocktwits_block = social_block(ticker, "StockTwits", fetch_stocktwits_messages(
-            ticker, limit=30, start_date=start_date, end_date=end_date
-        ))
-        reddit_block = social_block(
-            ticker, "Reddit", fetch_reddit_posts(ticker, start_date=start_date, end_date=end_date)
-        )
+        news_block, stocktwits_raw, reddit_raw = prefetch_sources(ticker, start_date, end_date)
+        stocktwits_block, reddit_block = social_blocks(ticker, stocktwits_raw, reddit_raw)
 
         system_message = _build_system_message(
             ticker=ticker,

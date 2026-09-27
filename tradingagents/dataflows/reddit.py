@@ -29,6 +29,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from .config import get_config
 from .date_window import coverage_gap, in_window
 from .symbol_utils import crypto_base
 
@@ -195,6 +196,12 @@ def _fetch_subreddit_rss(
             # only our own fallback so concurrent runs don't retry in lockstep.
             retry_after = _retry_after_seconds(exc)
             wait = retry_after if retry_after is not None else _jitter(_RETRY_FALLBACK_SECONDS)
+            cap = get_config().get("social_max_retry_wait")
+            if cap is not None and wait > float(cap):
+                # The operator prefers a missing feed to a long stall.
+                logger.warning("Reddit RSS 429 for r/%s · %s asks for %.0fs (cap %.0fs); skipping",
+                               sub, ticker, wait, float(cap))
+                return None
             logger.warning(
                 "Reddit RSS 429 for r/%s · %s — backing off %.1fs then retrying once",
                 sub, ticker, wait,
