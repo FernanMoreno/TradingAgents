@@ -221,33 +221,25 @@ def _get_stock_stats_bulk(
     indicator: Annotated[str, "technical indicator to calculate"],
     curr_date: Annotated[str, "current date for reference"]
 ) -> dict:
+    """Indicator value per date string, ``"N/A"`` where it is undefined.
+
+    Inside an ``ohlcv_scope`` the wrapped frame is shared by every indicator of
+    the symbol and date, so stockstats computes each column on one frame.
     """
-    Optimized bulk calculation of stock stats indicators.
-    Fetches data once and calculates indicator for all available dates.
-    Returns dict mapping date strings to indicator values.
-    """
-    from stockstats import wrap
+    import stockstats
 
-    data = load_ohlcv(symbol, curr_date)
-    df = wrap(data)
-    df["Date"] = df["Date"].dt.strftime("%Y-%m-%d")
+    from .stockstats_utils import run_memo
 
-    # Calculate the indicator for all rows at once
-    df[indicator]  # This triggers stockstats to calculate the indicator
+    def wrapped():
+        df = stockstats.wrap(load_ohlcv(symbol, curr_date))
+        df["DateStr"] = df["Date"].dt.strftime("%Y-%m-%d")
+        return df
 
-    # Create a dictionary mapping date strings to indicator values
-    result_dict = {}
-    for _, row in df.iterrows():
-        date_str = row["Date"]
-        indicator_value = row[indicator]
-
-        # Handle NaN/None values
-        if pd.isna(indicator_value):
-            result_dict[date_str] = "N/A"
-        else:
-            result_dict[date_str] = str(indicator_value)
-
-    return result_dict
+    df, lock = run_memo(("stockstats", normalize_symbol(symbol), str(curr_date)), wrapped)
+    with lock:  # stockstats adds the column in place; tool threads share the frame
+        values = df[indicator]
+        dates = df["DateStr"]
+    return dict(zip(dates, ("N/A" if pd.isna(v) else str(v) for v in values), strict=True))
 
 
 def get_stockstats_indicator(
