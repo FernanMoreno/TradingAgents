@@ -74,3 +74,4 @@ class BrokerOrder(BaseModel):
 
 class MarketClock(BaseModel):
     is_open: bool
+    next_close: float | None = None    # epoch seconds of the next close, when the broker says

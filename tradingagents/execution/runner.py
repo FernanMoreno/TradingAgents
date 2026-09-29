@@ -72,7 +72,8 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
                approval: ApprovalPolicy | None = None,
                notify: Callable[[OrderIntent, str], None] | None = None,
                now: Callable[[], float] = time.time, live_enabled: bool = False,
-               hold_lease: bool = True, make_graph: Callable[[], object] | None = None) -> RunOutcome:
+               hold_lease: bool = True, make_graph: Callable[[], object] | None = None,
+               observer: Callable[[str | None], None] | None = None) -> RunOutcome:
     """``approval`` None sends gated intents directly (library use); the CLI
     always passes the operator's policy, which defaults to manual.
 
@@ -90,7 +91,7 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
         with ohlcv_scope():
             return _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit,
                                      run_id, reference_price, evidence_fn, approval, notify, now,
-                                     live_enabled, make_graph)
+                                     live_enabled, make_graph, observer)
     finally:
         if hold_lease:
             store.release_lease(run_id)
@@ -106,7 +107,8 @@ def _audit_run(graph, ticker, audit) -> None:
         audit.append("structured_fallbacks", {"ticker": ticker, "by_agent": dict(fallbacks)})
 
 
-def _run_analyses(graph, make_graph, runs, ticker, trade_date, portfolio, audit) -> list[dict]:
+def _run_analyses(graph, make_graph, runs, ticker, trade_date, portfolio, audit,
+                  observer=None) -> list[dict]:
     """``runs`` independent analyses: ``{"state", "seconds", "error"}`` each, in run order.
 
     With a factory every extra run gets its own graph (graphs keep per-run
@@ -115,15 +117,19 @@ def _run_analyses(graph, make_graph, runs, ticker, trade_date, portfolio, audit)
     """
     def one(g):
         started = time.perf_counter()
+        audit.append("analysis_started", {"ticker": ticker})
         try:
             state, _signal = g.propagate(ticker, trade_date, portfolio=portfolio)
-            return {"state": state, "seconds": round(time.perf_counter() - started, 1), "error": None}
+            result = {"state": state, "seconds": round(time.perf_counter() - started, 1), "error": None}
         except Exception as exc:  # a failed run is a missing vote, not a failed ticker
             logger.warning("analysis run failed for %s: %s", ticker, exc)
-            return {"state": None, "seconds": round(time.perf_counter() - started, 1),
-                    "error": type(exc).__name__}
+            result = {"state": None, "seconds": round(time.perf_counter() - started, 1),
+                      "error": type(exc).__name__}
         finally:
             _audit_run(g, ticker, audit)
+        if observer is not None:
+            observer(result["error"])
+        return result
 
     if make_graph is None:
         return [one(graph) for _ in range(runs)]
@@ -136,7 +142,7 @@ def _run_analyses(graph, make_graph, runs, ticker, trade_date, portfolio, audit)
 
 def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, run_id,
                       reference_price, evidence_fn, approval, notify, now, live_enabled,
-                      make_graph=None) -> RunOutcome:
+                      make_graph=None, observer=None) -> RunOutcome:
     # Stop before spending an analysis when nothing may be sent.
     if store.kill_switch().active:
         return RunOutcome(None, None, "kill_switch")
@@ -147,8 +153,17 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
     tag = config_tag(getattr(graph, "config", None), votes=config.vote_runs)
 
     if config.vote_runs == 1:
-        final_state, _signal = graph.propagate(ticker, trade_date, portfolio=portfolio)
-        _audit_run(graph, ticker, audit)
+        audit.append("analysis_started", {"ticker": ticker})
+        try:
+            final_state, _signal = graph.propagate(ticker, trade_date, portfolio=portfolio)
+        except Exception as exc:
+            if observer is not None:
+                observer(type(exc).__name__)
+            raise
+        finally:
+            _audit_run(graph, ticker, audit)
+        if observer is not None:
+            observer(None)
         decision = final_state.get("final_decision_structured")
         if not decision:
             audit.append("decision", {"ticker": ticker, "trade_date": trade_date, "config_tag": tag,
@@ -164,7 +179,7 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
             return RunOutcome(None, None, "no_action")
     else:
         results = _run_analyses(graph, make_graph, config.vote_runs, ticker, trade_date,
-                                portfolio, audit)
+                                portfolio, audit, observer)
         decisions = [(r["state"] or {}).get("final_decision_structured") for r in results]
         vote = tally([d.get("rating") if d else None for d in decisions], config.vote_quorum)
         audit.append("vote", {
