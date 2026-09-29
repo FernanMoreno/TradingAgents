@@ -56,7 +56,9 @@ def build_intent(decision: dict | None, trader: dict | None, ticker: str, trade_
 
     if qty <= 0:
         return None
-    key = f"{run_id}|{symbol}|{trade_date}|{side.value}|{rating}"
+    # One order per ticker, day and side: a rerun that rates Overweight
+    # instead of Buy must find the same order, not send a second one.
+    key = f"{run_id}|{symbol}|{trade_date}|{side.value}"
     digest = hashlib.sha256(key.encode()).hexdigest()[:20]
     return OrderIntent(
         intent_id=digest, client_order_id=f"ta-{digest}", run_id=run_id, ticker=symbol,

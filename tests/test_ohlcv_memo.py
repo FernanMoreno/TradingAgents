@@ -136,7 +136,8 @@ def test_run_ticker_scopes_reference_price_and_evidence(tmp_path):
         "limits": {"allocated_capital": 1e4, "max_position_pct": 10, "max_concentration_pct": 25,
                    "max_daily_loss_pct": 2, "max_orders_per_day": 5, "price_band_pct": 1,
                    "max_consecutive_failures": 3},
-        "universe": ["AAPL"], "sizing_mode": "table", "rating_weights": {"Buy": 1.0}})
+        "universe": ["AAPL"], "sizing_mode": "table", "rating_weights": {"Buy": 1.0},
+        "vote_runs": 1, "vote_quorum": 1})
     store = ExecutionStore(tmp_path / "s.db")
     run_ticker(Graph(), "AAPL", "2026-09-28", config, FakeBroker(cash=1e4, equity=1e4), store,
                AuditLog(store), run_id="r", reference_price=price, evidence_fn=evidence)

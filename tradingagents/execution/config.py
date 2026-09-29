@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
 class ExecutionDisabled(RuntimeError):
@@ -63,6 +63,16 @@ class ExecutionConfig(BaseModel):
     # Tickers analyzed at once. 1 keeps the sequential path; raise it only with
     # an LLM concurrency limit in place, since provider rate limits abort a ticker.
     concurrency: int = Field(default=1, ge=1, le=8)
+    # Independent analyses per ticker and the completed runs needed to vote
+    # (spec 026): an order needs a strict majority of the completed runs.
+    vote_runs: int = Field(default=3, ge=1, le=7)
+    vote_quorum: int = Field(default=2, ge=1, le=7)
+
+    @model_validator(mode="after")
+    def _quorum_fits_runs(self):
+        if self.vote_quorum > self.vote_runs:
+            raise ValueError("vote_quorum cannot exceed vote_runs")
+        return self
 
     @field_validator("universe")
     @classmethod

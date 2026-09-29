@@ -29,6 +29,11 @@ rating_weights:
 # at a time. Keep 1 until an LLM rate limiter exists: a provider 429 aborts a ticker.
 concurrency: 1
 
+# Independent analyses per ticker; an order needs a strict majority of the
+# completed runs (at least vote_quorum). Multiplies token use by vote_runs.
+vote_runs: 3
+vote_quorum: 2
+
 # Optional. Evidence needed for NEW exposure (buys); sells are never blocked.
 # A buy is "strong" only if an event in its direction is corroborated (a
 # company/regulator release, or N independent outlets) and the market moved

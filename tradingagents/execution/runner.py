@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import secrets
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from tradingagents.dataflows.stockstats_utils import ohlcv_scope
@@ -19,6 +21,7 @@ from tradingagents.execution.gate import evaluate
 from tradingagents.execution.intents import build_intent
 from tradingagents.execution.models import BrokerSnapshot, IntentState, OrderIntent, OrderSide
 from tradingagents.execution.store import ExecutionStore
+from tradingagents.execution.voting import summary, tally
 from tradingagents.portfolio import PortfolioContext, Position
 
 logger = logging.getLogger(__name__)
@@ -68,12 +71,16 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
                approval: ApprovalPolicy | None = None,
                notify: Callable[[OrderIntent, str], None] | None = None,
                now: Callable[[], float] = time.time, live_enabled: bool = False,
-               hold_lease: bool = True) -> RunOutcome:
+               hold_lease: bool = True, make_graph: Callable[[], object] | None = None) -> RunOutcome:
     """``approval`` None sends gated intents directly (library use); the CLI
     always passes the operator's policy, which defaults to manual.
 
     ``hold_lease=False`` is for callers that already hold the lease for a whole
     universe run; the function then neither takes nor releases it.
+
+    With ``config.vote_runs > 1`` the ticker is analyzed that many times and an
+    order needs a majority (spec 026). ``make_graph`` builds one graph per extra
+    run so the runs go in parallel; without it they run one after another.
     """
     if hold_lease and not store.acquire_lease(run_id, LEASE_TTL_SECONDS):
         return RunOutcome(None, None, "lease_held")
@@ -82,19 +89,13 @@ def run_ticker(graph, ticker: str, trade_date: str, config: ExecutionConfig, bro
         with ohlcv_scope():
             return _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit,
                                      run_id, reference_price, evidence_fn, approval, notify, now,
-                                     live_enabled)
+                                     live_enabled, make_graph)
     finally:
         if hold_lease:
             store.release_lease(run_id)
 
 
-def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, run_id,
-                      reference_price, evidence_fn, approval, notify, now, live_enabled) -> RunOutcome:
-    # Stop before spending an analysis when nothing may be sent.
-    if store.kill_switch().active:
-        return RunOutcome(None, None, "kill_switch")
-    before = broker.snapshot()
-    final_state, _signal = graph.propagate(ticker, trade_date, portfolio=portfolio_from_snapshot(before))
+def _audit_run(graph, ticker, audit) -> None:
     timing = getattr(graph, "last_llm_timings", None)
     if timing is not None:
         # Node names and numbers only; never prompt or response text.
@@ -102,20 +103,95 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
     fallbacks = getattr(graph, "last_structured_fallbacks", None)
     if fallbacks:
         audit.append("structured_fallbacks", {"ticker": ticker, "by_agent": dict(fallbacks)})
-    decision = final_state.get("final_decision_structured")
-    if not decision:
-        audit.append("decision", {"ticker": ticker, "trade_date": trade_date,
-                                  "result": "no_structured_decision"})
-        return RunOutcome(None, None, "no_structured_decision")
 
-    # Re-read the book: the analysis can take minutes.
-    snapshot = broker.snapshot()
-    intent = build_intent(decision, final_state.get("trader_proposal_structured"), ticker,
-                          trade_date, run_id, config, snapshot, reference_price(ticker))
-    if intent is None:
-        audit.append("decision", {"ticker": ticker, "rating": decision.get("rating"),
-                                  "result": "no_action"})
-        return RunOutcome(None, None, "no_action")
+
+def _run_analyses(graph, make_graph, runs, ticker, trade_date, portfolio, audit) -> list[dict]:
+    """``runs`` independent analyses: ``{"state", "seconds", "error"}`` each, in run order.
+
+    With a factory every extra run gets its own graph (graphs keep per-run
+    state) and all run at once, each in a context copied here so the run caches
+    and config apply; the LLM limiter bounds the real load.
+    """
+    def one(g):
+        started = time.perf_counter()
+        try:
+            state, _signal = g.propagate(ticker, trade_date, portfolio=portfolio)
+            return {"state": state, "seconds": round(time.perf_counter() - started, 1), "error": None}
+        except Exception as exc:  # a failed run is a missing vote, not a failed ticker
+            logger.warning("analysis run failed for %s: %s", ticker, exc)
+            return {"state": None, "seconds": round(time.perf_counter() - started, 1),
+                    "error": type(exc).__name__}
+        finally:
+            _audit_run(g, ticker, audit)
+
+    if make_graph is None:
+        return [one(graph) for _ in range(runs)]
+    graphs = [graph] + [make_graph() for _ in range(runs - 1)]
+    contexts = [contextvars.copy_context() for _ in graphs]
+    with ThreadPoolExecutor(max_workers=runs, thread_name_prefix="vote") as pool:
+        futures = [pool.submit(ctx.run, one, g) for ctx, g in zip(contexts, graphs, strict=True)]
+        return [f.result() for f in futures]
+
+
+def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, run_id,
+                      reference_price, evidence_fn, approval, notify, now, live_enabled,
+                      make_graph=None) -> RunOutcome:
+    # Stop before spending an analysis when nothing may be sent.
+    if store.kill_switch().active:
+        return RunOutcome(None, None, "kill_switch")
+    before = broker.snapshot()
+    portfolio = portfolio_from_snapshot(before)
+
+    if config.vote_runs == 1:
+        final_state, _signal = graph.propagate(ticker, trade_date, portfolio=portfolio)
+        _audit_run(graph, ticker, audit)
+        decision = final_state.get("final_decision_structured")
+        if not decision:
+            audit.append("decision", {"ticker": ticker, "trade_date": trade_date,
+                                      "result": "no_structured_decision"})
+            return RunOutcome(None, None, "no_structured_decision")
+        # Re-read the book: the analysis can take minutes.
+        snapshot = broker.snapshot()
+        intent = build_intent(decision, final_state.get("trader_proposal_structured"), ticker,
+                              trade_date, run_id, config, snapshot, reference_price(ticker))
+        if intent is None:
+            audit.append("decision", {"ticker": ticker, "rating": decision.get("rating"),
+                                      "result": "no_action"})
+            return RunOutcome(None, None, "no_action")
+    else:
+        results = _run_analyses(graph, make_graph, config.vote_runs, ticker, trade_date,
+                                portfolio, audit)
+        decisions = [(r["state"] or {}).get("final_decision_structured") for r in results]
+        vote = tally([d.get("rating") if d else None for d in decisions], config.vote_quorum)
+        audit.append("vote", {
+            "ticker": ticker, "trade_date": trade_date, "result": vote.result,
+            "reason": vote.reason, "agreeing": vote.agreeing, "summary": summary(vote),
+            "runs": [{"rating": d.get("rating") if d else None, "direction": direction,
+                      "seconds": r["seconds"], "error": r["error"]}
+                     for d, direction, r in zip(decisions, vote.directions, results, strict=True)],
+        })
+        if vote.result is None:
+            return RunOutcome(None, None, vote.reason)
+        if vote.result == "neutral":
+            audit.append("decision", {"ticker": ticker, "rating": "Hold", "result": "no_action",
+                                      "vote": summary(vote)})
+            return RunOutcome(None, None, "no_action")
+        # Re-read the book: the analyses can take minutes.
+        snapshot = broker.snapshot()
+        price = reference_price(ticker)
+        candidates = [
+            build_intent(d, (r["state"] or {}).get("trader_proposal_structured"), ticker,
+                         trade_date, run_id, config, snapshot, price)
+            for d, direction, r in zip(decisions, vote.directions, results, strict=True)
+            if direction == vote.result
+        ]
+        candidates = [c for c in candidates if c is not None]
+        if not candidates:
+            audit.append("decision", {"ticker": ticker, "result": "no_action", "vote": summary(vote)})
+            return RunOutcome(None, None, "no_action")
+        # The most conservative agreeing run sets the size (FR-004).
+        intent = min(candidates, key=lambda c: c.qty).model_copy(
+            update={"vote_summary": summary(vote), "vote_agreement": vote.agreement})
 
     existing = store.find_by_client_order_id(intent.client_order_id)
     if existing is not None and existing.state in _ALREADY_SENT:
@@ -124,7 +200,8 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
         return RunOutcome(existing, existing.state, "already_pending")
 
     audit.append("decision", {"ticker": ticker, "rating": intent.rating, "qty": intent.qty,
-                              "sizing_source": intent.sizing_source}, intent_id=intent.intent_id)
+                              "sizing_source": intent.sizing_source,
+                              "vote": intent.vote_summary}, intent_id=intent.intent_id)
     evidence = _assess(evidence_fn, intent) if config.evidence.enabled else None
     if evidence is not None:
         audit.append("evidence", evidence.model_dump(), intent_id=intent.intent_id)
