@@ -68,6 +68,22 @@ healthy call in a real run). A request that times
 out, usually a stalled connection, is retried once. Without this limit the SDK
 waited 600 s and then failed the ticker.
 
+## Paper evaluation and going live
+
+`tradingagents exec evaluate [--export DIR]` reads the audit ledger and the
+prices after each horizon (5 and 20 trading days, versus SPY) and reports:
+hit rate, average excess return, drawdown from the audited equity, hard-limit
+breaches (must be 0), how often the voting runs disagreed, time and tokens per
+run, and every metric per configuration (debate mode, models, votes, token
+cap). A horizon that has not passed, or a symbol without prices, is excluded
+from the rates, never counted as a loss.
+
+Live mode is refused unless `execution.yaml` has a `go_live` section and the
+report passes every threshold in it (plus the existing switches). Without
+voting (`vote_runs: 1`) the consistency criterion cannot be measured and fails,
+so run the paper period with voting on. The report fingerprint is audited
+(`live_gate`) when live starts.
+
 ## Voting across runs
 
 The same inputs can yield opposite ratings (MSFT on 2026-09-25 gave Sell four

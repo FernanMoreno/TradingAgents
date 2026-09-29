@@ -29,6 +29,16 @@ rating_weights:
 # at a time. Keep 1 until an LLM rate limiter exists: a provider 429 aborts a ticker.
 concurrency: 1
 
+# Paper-period thresholds that must pass before live can start. Without this
+# section live stays refused. Values approved by the operator on 2026-09-29.
+go_live:
+  min_weeks: 4
+  min_decisions: 40
+  min_hit_rate_20d_pct: 55
+  max_drawdown_pct: 10          # 5 x the daily-loss limit (2 %)
+  min_avg_excess_return_pct: 0
+  max_inconsistency_pct: 20
+
 # Independent analyses per ticker; an order needs a strict majority of the
 # completed runs (at least vote_quorum). Multiplies token use by vote_runs.
 vote_runs: 3

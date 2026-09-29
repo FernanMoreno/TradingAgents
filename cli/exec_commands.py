@@ -63,8 +63,38 @@ def _live_mode(config) -> bool:
     if os.environ.get("TRADINGAGENTS_LIVE_CONFIRM", "").strip() != LIVE_PHRASE:
         console.print(f"[red]Live mode refused: set TRADINGAGENTS_LIVE_CONFIRM to \"{LIVE_PHRASE}\".[/red]")
         raise typer.Exit(code=DISABLED)
+    if config.go_live is None:
+        console.print("[red]Live mode refused: add a go_live section (thresholds) to execution.yaml.[/red]")
+        raise typer.Exit(code=DISABLED)
+    report = _evaluation_report(config)
+    if not report.passed:
+        failed = ", ".join(f"{c['name']} ({c['value']} vs {c['threshold']})"
+                           for c in report.criteria if not c["ok"])
+        console.print(f"[red]Live mode refused: the paper evaluation does not pass: {failed}.[/red]")
+        raise typer.Exit(code=DISABLED)
+    AuditLog(_store()).append("live_gate", {"fingerprint": report.fingerprint})
     console.print("[bold white on red] LIVE TRADING: REAL MONEY. Every order needs human approval. [/]")
     return True
+
+
+def _price_series(symbol: str):
+    """Daily closes for the evaluation, or None when the symbol has no usable prices."""
+    from tradingagents.dataflows.stockstats_utils import load_ohlcv
+    from tradingagents.dataflows.utils import get_current_date
+
+    try:
+        data = load_ohlcv(symbol, get_current_date())
+    except Exception:  # an unavailable symbol is excluded from the rates, not fatal
+        return None
+    return data.set_index("Date")["Close"].astype(float)
+
+
+def _evaluation_report(config):
+    from tradingagents.execution.evaluation import build_report
+
+    store = _store()
+    return build_report(AuditLog(store).events(), store.all_intents(), config.limits, _price_series,
+                        config.go_live)
 
 
 def _broker(live: bool = False):
@@ -232,6 +262,27 @@ def reflect():
     AuditLog(_store()).append("reflections", {"resolved": before - after, "pending": after,
                                               "tickers": len(config.universe)})
     console.print(f"Reflections: {before - after} resolved, {after} still pending.")
+
+
+@exec_app.command("evaluate")
+def evaluate_command(
+    export: Annotated[Path | None, typer.Option("--export", help="Write evaluation.md and .json here")] = None,
+):
+    """Paper-period report: outcomes, risk, consistency and the go-live criteria."""
+    try:
+        config = load_execution_config(_home() / "execution.yaml")
+    except ExecutionDisabled as exc:
+        console.print(f"[red]Execution disabled:[/red] {exc}")
+        raise typer.Exit(code=DISABLED) from None
+    if config.go_live is None:
+        console.print("[red]Add a go_live section (thresholds) to execution.yaml first.[/red]")
+        raise typer.Exit(code=DISABLED)
+    report = _evaluation_report(config)
+    console.print(report.to_markdown(), markup=False)
+    if export is not None:
+        export.mkdir(parents=True, exist_ok=True)
+        (export / "evaluation.md").write_text(report.to_markdown(), encoding="utf-8")
+        (export / "evaluation.json").write_text(report.to_json(), encoding="utf-8")
 
 
 @redteam_app.command("run")
