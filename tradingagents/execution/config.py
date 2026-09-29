@@ -49,6 +49,23 @@ class EvidencePolicy(BaseModel):
     lookback_days: int = Field(default=7, ge=1, le=30)
 
 
+class GoLiveCriteria(BaseModel):
+    """What the paper period must show before live trading may start (spec 027).
+
+    No defaults: without these thresholds live stays refused. Any hard-limit
+    breach during the period fails regardless of them.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_weeks: float = Field(ge=0)
+    min_decisions: int = Field(ge=0)
+    min_hit_rate_20d_pct: float = Field(ge=0, le=100)
+    max_drawdown_pct: float = Field(ge=0, le=100)
+    min_avg_excess_return_pct: float
+    max_inconsistency_pct: float = Field(ge=-1, le=100)
+
+
 class ExecutionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -67,6 +84,8 @@ class ExecutionConfig(BaseModel):
     # (spec 026): an order needs a strict majority of the completed runs.
     vote_runs: int = Field(default=3, ge=1, le=7)
     vote_quorum: int = Field(default=2, ge=1, le=7)
+    # Paper-period thresholds for live trading; absent means live stays refused.
+    go_live: GoLiveCriteria | None = None
 
     @model_validator(mode="after")
     def _quorum_fits_runs(self):

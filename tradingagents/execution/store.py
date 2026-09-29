@@ -202,6 +202,11 @@ class ExecutionStore:
             )
             return cur.rowcount == 1
 
+    def all_intents(self) -> list[OrderIntent]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT body, state FROM intents ORDER BY rowid").fetchall()
+        return [i for i in (self._row_to_intent(r) for r in rows) if i is not None]
+
     def orders_sent_on(self, trade_date: str) -> int:
         placeholders = ",".join("?" * len(_SENT_STATES))
         with self.connect() as conn:

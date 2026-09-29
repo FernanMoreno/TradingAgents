@@ -17,6 +17,7 @@ from tradingagents.execution.approval import ApprovalPolicy, needs_approval
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.broker.port import BrokerError, BrokerPort, BrokerUnknownResult
 from tradingagents.execution.config import ExecutionConfig
+from tradingagents.execution.evaluation import config_tag
 from tradingagents.execution.gate import evaluate
 from tradingagents.execution.intents import build_intent
 from tradingagents.execution.models import BrokerSnapshot, IntentState, OrderIntent, OrderSide
@@ -141,13 +142,16 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
         return RunOutcome(None, None, "kill_switch")
     before = broker.snapshot()
     portfolio = portfolio_from_snapshot(before)
+    audit.append("equity", {"ticker": ticker, "equity": before.equity, "cash": before.cash,
+                            "day_pl": before.day_pl})
+    tag = config_tag(getattr(graph, "config", None), votes=config.vote_runs)
 
     if config.vote_runs == 1:
         final_state, _signal = graph.propagate(ticker, trade_date, portfolio=portfolio)
         _audit_run(graph, ticker, audit)
         decision = final_state.get("final_decision_structured")
         if not decision:
-            audit.append("decision", {"ticker": ticker, "trade_date": trade_date,
+            audit.append("decision", {"ticker": ticker, "trade_date": trade_date, "config_tag": tag,
                                       "result": "no_structured_decision"})
             return RunOutcome(None, None, "no_structured_decision")
         # Re-read the book: the analysis can take minutes.
@@ -155,8 +159,8 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
         intent = build_intent(decision, final_state.get("trader_proposal_structured"), ticker,
                               trade_date, run_id, config, snapshot, reference_price(ticker))
         if intent is None:
-            audit.append("decision", {"ticker": ticker, "rating": decision.get("rating"),
-                                      "result": "no_action"})
+            audit.append("decision", {"ticker": ticker, "trade_date": trade_date, "config_tag": tag,
+                                      "rating": decision.get("rating"), "result": "no_action"})
             return RunOutcome(None, None, "no_action")
     else:
         results = _run_analyses(graph, make_graph, config.vote_runs, ticker, trade_date,
@@ -164,7 +168,7 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
         decisions = [(r["state"] or {}).get("final_decision_structured") for r in results]
         vote = tally([d.get("rating") if d else None for d in decisions], config.vote_quorum)
         audit.append("vote", {
-            "ticker": ticker, "trade_date": trade_date, "result": vote.result,
+            "ticker": ticker, "trade_date": trade_date, "config_tag": tag, "result": vote.result,
             "reason": vote.reason, "agreeing": vote.agreeing, "summary": summary(vote),
             "runs": [{"rating": d.get("rating") if d else None, "direction": direction,
                       "seconds": r["seconds"], "error": r["error"]}
@@ -173,8 +177,8 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
         if vote.result is None:
             return RunOutcome(None, None, vote.reason)
         if vote.result == "neutral":
-            audit.append("decision", {"ticker": ticker, "rating": "Hold", "result": "no_action",
-                                      "vote": summary(vote)})
+            audit.append("decision", {"ticker": ticker, "trade_date": trade_date, "config_tag": tag,
+                                      "rating": "Hold", "result": "no_action", "vote": summary(vote)})
             return RunOutcome(None, None, "no_action")
         # Re-read the book: the analyses can take minutes.
         snapshot = broker.snapshot()
@@ -187,7 +191,8 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
         ]
         candidates = [c for c in candidates if c is not None]
         if not candidates:
-            audit.append("decision", {"ticker": ticker, "result": "no_action", "vote": summary(vote)})
+            audit.append("decision", {"ticker": ticker, "trade_date": trade_date, "config_tag": tag,
+                                      "result": "no_action", "vote": summary(vote)})
             return RunOutcome(None, None, "no_action")
         # The most conservative agreeing run sets the size (FR-004).
         intent = min(candidates, key=lambda c: c.qty).model_copy(
@@ -199,7 +204,8 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
     if existing is not None and existing.state in _AWAITING:
         return RunOutcome(existing, existing.state, "already_pending")
 
-    audit.append("decision", {"ticker": ticker, "rating": intent.rating, "qty": intent.qty,
+    audit.append("decision", {"ticker": ticker, "trade_date": trade_date, "config_tag": tag,
+                              "rating": intent.rating, "qty": intent.qty,
                               "sizing_source": intent.sizing_source,
                               "vote": intent.vote_summary}, intent_id=intent.intent_id)
     evidence = _assess(evidence_fn, intent) if config.evidence.enabled else None
