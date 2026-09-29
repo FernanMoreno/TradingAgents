@@ -374,7 +374,8 @@ def run(
             outcome = run_ticker(graph, ticker, trade_date, config, broker, store, audit,
                                  run_id=run_id, reference_price=_reference_price,
                                  evidence_fn=evidence_fn, approval=policies.current(),
-                                 notify=notifier, live_enabled=live, hold_lease=hold_lease)
+                                 notify=notifier, live_enabled=live, hold_lease=hold_lease,
+                                 make_graph=lambda: TradingAgentsGraph(**kwargs))
             _report(ticker, outcome)
             return outcome
 

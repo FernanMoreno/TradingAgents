@@ -35,6 +35,8 @@ class ApprovalPolicy(BaseModel):
     max_auto_notional: float = Field(default=1000.0, ge=0)
     max_auto_pct: float = Field(default=5.0, ge=0, le=100)
     require_on_weak_evidence: bool = True
+    # Share of voting runs that must agree for automatic approval (1.0 = unanimity).
+    min_auto_agreement: float = Field(default=1.0, ge=0, le=1)
     expiry_minutes: int = Field(default=60, ge=1, le=24 * 60)
     telegram: TelegramAccess = Field(default_factory=TelegramAccess)
 
@@ -59,6 +61,8 @@ def needs_approval(intent: OrderIntent, evidence_strength: str | None, policy: A
     if (policy.require_on_weak_evidence and intent.side == OrderSide.BUY
             and evidence_strength != "strong"):
         return True, "weak_evidence"
+    if intent.vote_agreement is not None and intent.vote_agreement < policy.min_auto_agreement:
+        return True, "weak_consensus"
     return False, "within_rules"
 
 

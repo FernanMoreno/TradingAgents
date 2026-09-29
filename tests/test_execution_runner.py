@@ -20,6 +20,8 @@ CONFIG = ExecutionConfig.model_validate({
     "universe": ["AAPL"],
     "sizing_mode": "table",
     "rating_weights": {"Buy": 1.0, "Overweight": 0.5, "Underweight": 0.5},
+    # Single-run semantics; voting has its own tests (test_execution_voting.py).
+    "vote_runs": 1, "vote_quorum": 1,
 })
 
 

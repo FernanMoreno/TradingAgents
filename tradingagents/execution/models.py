@@ -46,6 +46,9 @@ class OrderIntent(BaseModel):
     policy_hash: str | None = None
     approval_reason: str | None = None
     evidence_strength: str | None = None
+    # Voting (spec 026): "2/3 agree (Buy, Buy, Hold)" and the agreeing share.
+    vote_summary: str | None = None
+    vote_agreement: float | None = None
 
 
 class BrokerSnapshot(BaseModel):

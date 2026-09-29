@@ -68,6 +68,23 @@ healthy call in a real run). A request that times
 out, usually a stalled connection, is retried once. Without this limit the SDK
 waited 600 s and then failed the ticker.
 
+## Voting across runs
+
+The same inputs can yield opposite ratings (MSFT on 2026-09-25 gave Sell four
+times and Overweight once). `exec run` therefore analyzes each ticker
+`vote_runs` times (default 3, in parallel) and proposes an order only when a
+strict majority of the completed runs agrees on a direction (buy: Buy or
+Overweight; sell: Underweight or Sell). No majority, or fewer completed runs
+than `vote_quorum` (default 2), means no order, and the audit records every
+rating (`vote` event). The size comes from the most conservative agreeing run.
+The approval message shows the vote, and in `rules` mode an order is approved
+automatically only with at least `min_auto_agreement` of the runs (default
+unanimity). Voting multiplies token use by `vote_runs`; set `vote_runs: 1` in
+`execution.yaml` for a single analysis.
+
+An order is keyed by ticker, day and side, so a same-day rerun that rates
+Overweight instead of Buy finds the existing order instead of sending another.
+
 ## Parallel analysts
 
 `exec run` runs the four analysts (market, sentiment, news, fundamentals) at

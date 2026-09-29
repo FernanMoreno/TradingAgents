@@ -70,7 +70,8 @@ def pending_message(intent: OrderIntent, reason: str) -> tuple[str, dict]:
         f"{intent.ticker}: {intent.side.value.upper()} {intent.qty} @ limit {intent.limit_price:.2f}"
         f" (~{notional:,.0f} USD)\n"
         f"Rating: {intent.rating} · evidence: {intent.evidence_strength or 'not assessed'}\n"
-        f"Why approval: {reason}\n"
+        + (f"Vote: {intent.vote_summary}\n" if intent.vote_summary else "")
+        + f"Why approval: {reason}\n"
         f"Intent: {intent.intent_id}"
     )
     markup = {"inline_keyboard": [[
