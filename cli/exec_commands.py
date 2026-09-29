@@ -397,6 +397,29 @@ def run(
         console.print("Market closed; nothing to do.")
         return
 
+    from tradingagents.execution.budget import RunGovernor, estimate_ticker_seconds, plan_run
+
+    events = audit.events()
+    workers = 1 if confirm else min(config.concurrency, len(names))
+    per_ticker = estimate_ticker_seconds(events, config.budget.default_ticker_minutes * 60)
+    next_close = broker.clock().next_close
+    deadline = (next_close - config.budget.deadline_minutes_before_close * 60
+                if next_close is not None else None)
+    held = {t for t, qty in broker.snapshot().positions.items() if qty}
+    plan = plan_run(names, held, _time.time(), deadline, per_ticker, workers)
+    audit.append("run_plan", {"order": plan.order, "skipped": plan.skipped, "deadline": deadline,
+                              "per_ticker_seconds": per_ticker})
+    for ticker, reason in plan.skipped:
+        console.print(f"{ticker}: skipped ({reason}); not enough time before the close.")
+    if not plan.order:
+        return
+    names = plan.order
+    today = _time.strftime("%Y-%m-%d")
+    analyses_today = sum(1 for e in events if e["type"] == "analysis_started"
+                         and _time.strftime("%Y-%m-%d", _time.localtime(e["at"])) == today)
+    governor = RunGovernor(deadline=deadline, workers=workers, budget=config.budget,
+                           analyses_today=analyses_today)
+
     from tradingagents.graph.trading_graph import TradingAgentsGraph
 
     policies = _policies()
@@ -413,6 +436,7 @@ def run(
     run_id = f"exec-{trade_date}"
     # Terminal prompts cannot be answered from several threads at once.
     workers = 1 if confirm else min(config.concurrency, len(names))
+    governor.workers = workers
     if confirm and config.concurrency > 1:
         console.print("--confirm asks in this terminal, so tickers run one at a time.")
 
@@ -426,7 +450,8 @@ def run(
                                  run_id=run_id, reference_price=_reference_price,
                                  evidence_fn=evidence_fn, approval=policies.current(),
                                  notify=notifier, live_enabled=live, hold_lease=hold_lease,
-                                 make_graph=lambda: TradingAgentsGraph(**kwargs))
+                                 make_graph=lambda: TradingAgentsGraph(**kwargs),
+                                 observer=governor.observe)
             _report(ticker, outcome)
             return outcome
 
@@ -447,7 +472,8 @@ def run(
 
     # The market was already checked above when --skip-if-closed was given.
     if workers <= 1:
-        summary = schedule.run_universe(names, make_run_one(), market_open=None, audit=audit)
+        summary = schedule.run_universe(names, make_run_one(), market_open=None, audit=audit,
+                                    governor=governor)
     else:
         # One lease for the whole universe: a worker finishing early must not
         # free it while the others are still trading.
@@ -457,11 +483,34 @@ def run(
             raise typer.Exit(code=DISABLED)
         try:
             summary = schedule.run_universe_parallel(
-                names, lambda: make_run_one(hold_lease=False), workers, None, audit)
+                names, lambda: make_run_one(hold_lease=False), workers, None, audit,
+                governor=governor)
         finally:
             store.release_lease(run_id)
+    for ticker, reason in summary.skipped:
+        console.print(f"{ticker}: skipped ({reason})", markup=False)
     for ticker, message in summary.errors:
         console.print(f"[yellow]{ticker}: failed ({message}); the other tickers ran.[/yellow]")
+
+
+@exec_app.command("budget")
+def budget_report():
+    """Analyses, minutes, tokens and failures per day, and what one run of the universe costs."""
+    from tradingagents.execution.budget import estimate_ticker_seconds, project, usage_by_day
+
+    try:
+        config = load_execution_config(_home() / "execution.yaml")
+    except ExecutionDisabled as exc:
+        console.print(f"[red]Execution disabled:[/red] {exc}")
+        raise typer.Exit(code=DISABLED) from None
+    events = AuditLog(_store()).events()
+    for day in usage_by_day(events):
+        console.print(f"{day['date']}: {day['analyses']} analyses, {day['minutes']} min, "
+                      f"{day['tokens']} tokens, {day['failures']} failures", markup=False)
+    per_ticker = estimate_ticker_seconds(events, config.budget.default_ticker_minutes * 60)
+    p = project(config, per_ticker, config.concurrency)
+    console.print(f"Projection: {p['tickers']} tickers, {p['analyses']} analyses, "
+                  f"about {p['minutes']} min at concurrency {config.concurrency}", markup=False)
 
 
 @exec_app.command("daemon")

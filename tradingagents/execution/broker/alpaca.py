@@ -56,7 +56,10 @@ class AlpacaBroker:
         )
 
     def clock(self) -> MarketClock:
-        return MarketClock(is_open=bool(self.client.get_clock().is_open))
+        clock = self.client.get_clock()
+        next_close = getattr(clock, "next_close", None)
+        return MarketClock(is_open=bool(clock.is_open),
+                           next_close=next_close.timestamp() if next_close else None)
 
     def find_order(self, client_order_id: str) -> BrokerOrder | None:
         try:

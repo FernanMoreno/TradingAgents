@@ -199,7 +199,7 @@ def _patch_cli(monkeypatch, seen):
     monkeypatch.setattr("tradingagents.graph.trading_graph.TradingAgentsGraph", lambda **k: object())
     monkeypatch.setattr(ec, "_evidence_fn", lambda graph, config: None)
 
-    def fake_parallel(tickers, make_run_one, workers, market_open, audit):
+    def fake_parallel(tickers, make_run_one, workers, market_open, audit, governor=None):
         store = ExecutionStore(ec._home() / "state.db")
         seen["workers"] = workers
         seen["lease_free"] = store.acquire_lease("intruder", 60)

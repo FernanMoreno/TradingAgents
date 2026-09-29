@@ -66,6 +66,18 @@ class GoLiveCriteria(BaseModel):
     max_inconsistency_pct: float = Field(ge=-1, le=100)
 
 
+class RunBudget(BaseModel):
+    """Time and quota limits for one run (spec 031). Defaults never run past the close."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    deadline_minutes_before_close: int = Field(default=45, ge=0, le=390)
+    failure_rate_threshold: float = Field(default=0.3, gt=0, le=1)
+    failure_window_minutes: int = Field(default=60, ge=1, le=24 * 60)
+    max_analyses_per_day: int | None = Field(default=None, ge=1)
+    default_ticker_minutes: float = Field(default=30.0, gt=0)
+
+
 class ExecutionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -86,6 +98,7 @@ class ExecutionConfig(BaseModel):
     vote_quorum: int = Field(default=2, ge=1, le=7)
     # Paper-period thresholds for live trading; absent means live stays refused.
     go_live: GoLiveCriteria | None = None
+    budget: RunBudget = Field(default_factory=RunBudget)
 
     @model_validator(mode="after")
     def _quorum_fits_runs(self):

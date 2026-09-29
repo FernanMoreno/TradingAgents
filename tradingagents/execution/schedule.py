@@ -22,10 +22,16 @@ class RunSummary:
     results: list = field(default_factory=list)   # (ticker, RunOutcome)
     errors: list = field(default_factory=list)    # (ticker, message)
     skipped_reason: str | None = None
+    skipped: list = field(default_factory=list)   # (ticker, reason): not started (spec 031)
+
+
+def _skip(summary: RunSummary, audit: AuditLog, ticker: str, reason: str) -> None:
+    audit.append("ticker_skipped", {"ticker": ticker, "reason": reason})
+    summary.skipped.append((ticker, reason))
 
 
 def run_universe(tickers: list[str], run_one: Callable, market_open: Callable[[], bool] | None,
-                 audit: AuditLog) -> RunSummary:
+                 audit: AuditLog, governor=None) -> RunSummary:
     """Run ``run_one(ticker)`` for each ticker. ``market_open`` None skips the clock check."""
     summary = RunSummary()
     if market_open is not None and not market_open():
@@ -33,6 +39,9 @@ def run_universe(tickers: list[str], run_one: Callable, market_open: Callable[[]
         audit.append("run_skipped", {"reason": "market_closed", "tickers": tickers})
         return summary
     for ticker in tickers:
+        if governor is not None and (reason := governor.enter(ticker)):
+            _skip(summary, audit, ticker, reason)
+            continue
         try:
             summary.results.append((ticker, run_one(ticker)))
         except Exception as exc:  # one ticker's failure must not cost the rest of the run
@@ -40,11 +49,15 @@ def run_universe(tickers: list[str], run_one: Callable, market_open: Callable[[]
             logger.warning("scheduled run failed for %s: %s", ticker, message)
             audit.append("ticker_error", {"ticker": ticker, "error": message})
             summary.errors.append((ticker, message))
+        finally:
+            if governor is not None:
+                governor.leave()
     return summary
 
 
 def run_universe_parallel(tickers: list[str], make_run_one: Callable[[], Callable], workers: int,
-                          market_open: Callable[[], bool] | None, audit: AuditLog) -> RunSummary:
+                          market_open: Callable[[], bool] | None, audit: AuditLog,
+                          governor=None) -> RunSummary:
     """Like ``run_universe`` with up to ``workers`` tickers at once.
 
     ``make_run_one()`` is called once per worker thread: a graph keeps per-run
@@ -58,9 +71,15 @@ def run_universe_parallel(tickers: list[str], make_run_one: Callable[[], Callabl
     local = threading.local()
 
     def one(ticker):
-        if not hasattr(local, "run_one"):
-            local.run_one = make_run_one()
-        return local.run_one(ticker)
+        if governor is not None and (reason := governor.enter(ticker)):
+            return ("skipped", reason)
+        try:
+            if not hasattr(local, "run_one"):
+                local.run_one = make_run_one()
+            return local.run_one(ticker)
+        finally:
+            if governor is not None:
+                governor.leave()
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ticker") as pool:
         futures = {pool.submit(one, ticker): (i, ticker) for i, ticker in enumerate(tickers)}
@@ -72,7 +91,9 @@ def run_universe_parallel(tickers: list[str], make_run_one: Callable[[], Callabl
             except Exception as exc:  # one ticker's failure must not cost the rest of the run
                 done.append((i, ticker, None, str(exc) or type(exc).__name__))
     for _i, ticker, outcome, message in sorted(done, key=lambda d: d[0]):
-        if message is None:
+        if message is None and isinstance(outcome, tuple) and outcome[:1] == ("skipped",):
+            _skip(summary, audit, ticker, outcome[1])
+        elif message is None:
             summary.results.append((ticker, outcome))
         else:
             logger.warning("scheduled run failed for %s: %s", ticker, message)
