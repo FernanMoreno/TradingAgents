@@ -84,6 +84,17 @@ voting (`vote_runs: 1`) the consistency criterion cannot be measured and fails,
 so run the paper period with voting on. The report fingerprint is audited
 (`live_gate`) when live starts.
 
+## Run budget
+
+`exec run` plans each run against the market close (spec 031). Held positions are
+analyzed first; tickers that cannot finish before `next_close` minus
+`budget.deadline_minutes_before_close` are skipped with reason `no_time` and audited
+(`run_plan`, `ticker_skipped`). During the run a governor lowers the number of
+active tickers by one while more than `budget.failure_rate_threshold` of recent
+analyses failed, and stops starting tickers after a quota error, after the
+deadline, or at `budget.max_analyses_per_day`. `exec budget` prints analyses,
+minutes, tokens and failures per day plus the projected cost of the universe.
+
 ## Voting across runs
 
 The same inputs can yield opposite ratings (MSFT on 2026-09-25 gave Sell four

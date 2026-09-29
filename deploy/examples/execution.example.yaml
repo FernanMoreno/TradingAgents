@@ -56,3 +56,11 @@ evidence:
   market_move_pct: 1.0       # min % move in the event's direction
   volume_ratio: 1.5          # min volume vs its 20-day average
   lookback_days: 7
+
+# Time and quota budget per run (all optional).
+budget:
+  deadline_minutes_before_close: 45
+  failure_rate_threshold: 0.3
+  failure_window_minutes: 60
+  # max_analyses_per_day: 27
+  default_ticker_minutes: 30
