@@ -8,8 +8,10 @@ from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.store import ExecutionStore
 
 SECRETS = {
-    "ALPACA_API_KEY": "PKLEAKCHECKKEY000000",
-    "ALPACA_SECRET_KEY": "leak-check-secret-value-0123456789",
+    "TRADINGAGENTS_TR_PHONE": "+491234567890",
+    "TRADINGAGENTS_TR_PIN": "PIN-LEAK-CHECK-9087",
+    "TRADINGAGENTS_TR_OTP": "OTP-LEAK-CHECK-128934",
+    "TRADINGAGENTS_TR_SESSION_COOKIE": "SESSION-LEAK-CHECK-0123456789",
     "TELEGRAM_BOT_TOKEN": "999999:LEAK-CHECK-TOKEN",
 }
 

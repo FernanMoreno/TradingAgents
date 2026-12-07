@@ -1025,6 +1025,33 @@ def test_the_reflection_states_the_window_it_judges():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("bad_price", [0.0, -1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize("series,index", [
+    ("stock", 0), ("stock", 5), ("benchmark", 0), ("benchmark", 5),
+])
+def test_fetch_returns_rejects_invalid_close_prices(monkeypatch, series, index, bad_price):
+    graph = object.__new__(TradingAgentsGraph)
+    stock_prices = [100.0, 102.0, 104.0, 103.0, 105.0, 106.0]
+    benchmark_prices = [400.0, 402.0, 404.0, 403.0, 405.0, 406.0]
+    prices = stock_prices if series == "stock" else benchmark_prices
+    prices[index] = bad_price
+
+    class _Ticker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, start, end):
+            values = benchmark_prices if self.symbol == "SPY" else stock_prices
+            return _price_df(values)
+
+    monkeypatch.setattr("tradingagents.graph.trading_graph.yf.Ticker", _Ticker)
+
+    result = graph._fetch_returns("NVDA", "2026-01-05", 5, benchmark="SPY")
+
+    assert result == (None, None, None, None)
+
+
+@pytest.mark.unit
 def test_a_longer_window_asks_for_enough_price_history(monkeypatch):
     """Trading days are not calendar days: a 21-day window needs about a month
     of bars, and asking for 28 days left every outcome unsettled."""
@@ -1041,7 +1068,7 @@ def test_a_longer_window_asks_for_enough_price_history(monkeypatch):
             asked["start"], asked["end"] = start, end
             import pandas as pd
             days = pd.bdate_range(start, end)
-            return pd.DataFrame({"Close": range(len(days))}, index=days)
+            return pd.DataFrame({"Close": [100.0 + i for i in range(len(days))]}, index=days)
 
     monkeypatch.setattr("tradingagents.graph.trading_graph.yf.Ticker", _Ticker)
 

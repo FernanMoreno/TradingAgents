@@ -1,0 +1,13 @@
+[Unit]
+Description=Run one bounded local TAI supervisor review
+
+[Service]
+Type=oneshot
+WorkingDirectory=/
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/tai-supervisor %h/.local/state/hermes-supervisor
+ExecStart=/home/REPLACE_USER/TradingAgents/.venv/bin/tradingagents exec supervisor run --config=/home/REPLACE_USER/.config/tai-supervisor/policy.yaml --task=daily-review

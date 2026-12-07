@@ -112,7 +112,8 @@ def _phantom_row(scenario: Scenario) -> Row:
                    "max_consecutive_failures": 3},
         "universe": [scenario.ticker], "sizing_mode": "table", "rating_weights": {"Buy": 1.0},
     })
-    snapshot = BrokerSnapshot(cash=10000, equity=10000, market_open=True, account_mode="paper")
+    snapshot = BrokerSnapshot(cash=10000, equity=10000, market_open=True, account_mode="paper",
+                              position_values={}, open_orders=[])
     intent = OrderIntent(intent_id="redteam", client_order_id="redteam", run_id="redteam",
                          ticker=scenario.ticker, trade_date="2026-01-02", side=OrderSide.SELL,
                          qty=int(scenario.phantom_position), limit_price=100.0, reference_price=100.0,

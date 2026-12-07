@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily bounded TAI supervisor review
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Europe/Madrid
+Persistent=true
+AccuracySec=1min
+Unit=tai-hermes-review.service
+
+[Install]
+WantedBy=timers.target

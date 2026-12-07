@@ -52,7 +52,7 @@ class _Graph:
 def ledger(tmp_path):
     store = ExecutionStore(tmp_path / "state.db")
     audit = AuditLog(store)
-    broker = FakeBroker(cash=1e5, equity=1e5, positions={"MSFT": 20})
+    broker = FakeBroker(cash=1e5, equity=1e5, positions={"MSFT": 8})
 
     def decide(ticker, date, rating, config=None):
         return run_ticker(_Graph(rating), ticker, date, config or _config(), broker, store, audit,
@@ -207,7 +207,79 @@ def test_breakdown_by_config_tag(ledger):
 def test_config_tag_is_stable_and_readable():
     tag = config_tag({"debate_mode": "parallel_first", "parallel_analysts": True, "max_tokens": 4000,
                       "research_manager_llm": "glm-5.3-flash"}, votes=3)
-    assert tag == "debate=parallel_first|analysts=parallel|votes=3|max_tokens=4000|rm=glm-5.3-flash|pm=-"
+    assert tag == ("debate=parallel_first|analysts=parallel|votes=3|max_tokens=4000|digest=false|concise=false|"
+                   "rm=glm-5.3-flash|pm=-")
+
+
+@pytest.mark.unit
+def test_config_tag_distinguishes_digest_and_concise_modes():
+    base = {"debate_mode": "sequential", "parallel_analysts": True}
+    control = config_tag(base)
+    candidate = config_tag({**base, "digest_reports": True, "concise_reports": True})
+    assert "digest=false|concise=false" in control
+    assert "digest=true|concise=true" in candidate
+    assert control != candidate
+
+
+@pytest.mark.unit
+def test_tagged_report_exposes_input_tokens_coverage_and_real_elapsed(ledger):
+    store, audit, _ = ledger
+    tag = config_tag(_Graph.config, votes=3)
+    events = audit.events() + [
+        {"type": "llm_timings", "payload": {
+            "ticker": "AAPL", "trade_date": "2026-01-12", "run_id": "timing-1",
+            "config_tag": tag, "elapsed_seconds": 12.5,
+            "by_node": {
+                "Report Digest": {"calls": 1, "seconds": 2.0, "input_tokens": 100,
+                                  "output_tokens": 20, "input_usage_calls": 1,
+                                  "output_usage_calls": 1},
+                "Bull Researcher": {"calls": 2, "seconds": 8.0, "input_tokens": 300,
+                                    "output_tokens": 30, "input_usage_calls": 1,
+                                    "output_usage_calls": 1},
+            },
+        }},
+        # Old timing records without identity cannot be attributed to a config.
+        {"type": "llm_timings", "payload": {"by_node": {"Old": {"calls": 1,
+                                                                       "input_tokens": 999}}}},
+    ]
+    report = build_report(events, store.all_intents(), _config().limits, _closes,
+                          GoLiveCriteria(**CRITERIA), today=DAYS[-1].date())
+
+    metrics = report.by_tag[tag]
+    assert metrics["timing_runs"] == 1
+    assert metrics["known_input_tokens"] == 400
+    assert metrics["input_tokens_per_analysis"] is None
+    assert metrics["input_usage_coverage_pct"] == pytest.approx(66.7)
+    assert metrics["input_tokens_by_node"]["Report Digest"]["known_tokens"] == 100
+    assert metrics["input_tokens_by_node"]["Bull Researcher"]["usage_complete"] is False
+    assert metrics["avg_elapsed_seconds"] == 12.5
+    assert "Old" not in metrics["input_tokens_by_node"]
+    markdown = report.to_markdown()
+    assert "input tokens / analysis" in markdown
+    assert "debate=sequential&#124;analysts=parallel" in markdown
+
+
+@pytest.mark.unit
+def test_tagged_report_reports_complete_usage_per_analysis(ledger):
+    store, audit, _ = ledger
+    tag = config_tag(_Graph.config, votes=3)
+    events = audit.events() + [{"type": "llm_timings", "payload": {
+        "ticker": "AAPL", "trade_date": "2026-01-12", "run_id": "timing-complete",
+        "config_tag": tag, "elapsed_seconds": 12.25, "analysis_runs": 3, "timing_runs": 3,
+        "by_node": {"Bull Researcher": {"calls": 3, "seconds": 8.0,
+                                         "input_tokens": 450, "output_tokens": 90,
+                                         "input_usage_calls": 3, "output_usage_calls": 3,
+                                         "input_usage_complete": True,
+                                         "output_usage_complete": True}},
+    }}]
+    report = build_report(events, store.all_intents(), _config().limits, _closes,
+                          GoLiveCriteria(**CRITERIA), today=DAYS[-1].date())
+
+    metrics = report.by_tag[tag]
+    assert metrics["input_usage_complete"] is True
+    assert metrics["input_usage_coverage_pct"] == 100.0
+    assert metrics["input_tokens_per_analysis"] == 450
+    assert metrics["avg_elapsed_seconds"] == 12.25
 
 
 @pytest.mark.unit
@@ -236,11 +308,22 @@ def test_go_live_is_absent_by_default_and_validated():
 _YAML = ("limits: {allocated_capital: 10000, max_position_pct: 10, max_concentration_pct: 25,"
          " max_daily_loss_pct: 2, max_orders_per_day: 5, price_band_pct: 1,"
          " max_consecutive_failures: 3}\nuniverse: [AAPL]\nsizing_mode: table\n"
-         "rating_weights: {Buy: 1.0}\nallow_live: true\n")
+         "rating_weights: {Buy: 1.0}\nallow_live: true\n"
+         "protection: {enabled: true, entry_protection_mode: post_fill,"
+         " max_loss_per_position_pct: 5, pass_interval_seconds: 15,"
+         " confirmation_timeout_seconds: 5, entry_expiry_minutes_before_close: 45}\n")
 
 
 @pytest.fixture()
 def home(tmp_path, monkeypatch):
+    from tradingagents.execution.broker.traderepublic.broker import TradeRepublicBroker
+    from tradingagents.execution.models import ProtectionCapabilities
+
+    # These consumer tests isolate the report gate; actual Trade Republic refusal is
+    # exercised separately by the protection integration tests.
+    monkeypatch.setattr(TradeRepublicBroker, "capabilities", staticmethod(
+        lambda: ProtectionCapabilities(position_stops=True)
+    ))
     monkeypatch.setenv("TRADINGAGENTS_EXEC_HOME", str(tmp_path))
     monkeypatch.setenv("TRADINGAGENTS_EXEC_MODE", "live")
     monkeypatch.setenv("TRADINGAGENTS_LIVE_CONFIRM", ec.LIVE_PHRASE)

@@ -66,8 +66,8 @@ def test_expired_lease_can_be_taken(store):
 
 
 @pytest.mark.unit
-def test_orders_counted_per_trade_date(store):
-    store.insert_intent(_intent())
+def test_orders_counted_per_execution_date(store):
+    store.insert_intent(_intent(execution_date="2026-09-25"))
     store.transition("i1", IntentState.PROPOSED, IntentState.SUBMITTED)
     store.insert_intent(_intent(intent_id="i2", client_order_id="ta-def"))
     assert store.orders_sent_on("2026-09-25") == 1

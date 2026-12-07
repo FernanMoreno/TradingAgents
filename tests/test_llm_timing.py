@@ -67,6 +67,74 @@ def test_missing_usage_leaves_tokens_empty():
     assert cb.calls[0]["node"] is None and cb.calls[0]["input_tokens"] is None
 
 
+@pytest.mark.unit
+def test_summary_distinguishes_llm_errors_from_successful_missing_usage():
+    cb = NodeTimingCallback()
+    missing_usage_run = uuid.uuid4()
+    cb.on_chat_model_start({}, [[]], run_id=missing_usage_run,
+                           metadata={"langgraph_node": "Bear Researcher"})
+    cb.on_llm_end(
+        LLMResult(generations=[[ChatGeneration(message=AIMessage(content="answer"))]]),
+        run_id=missing_usage_run,
+    )
+    error_run = uuid.uuid4()
+    cb.on_chat_model_start({}, [[]], run_id=error_run,
+                           metadata={"langgraph_node": "Bear Researcher"})
+    cb.on_llm_error(RuntimeError(SECRET), run_id=error_run)
+
+    summary = cb.summary()["Bear Researcher"]
+    assert summary["calls"] == 2
+    assert summary["error_calls"] == 1
+    assert summary["input_usage_calls"] == 0
+    assert summary["calls"] - summary["error_calls"] == 1
+    assert "RuntimeError" not in str(summary) and SECRET not in str(summary)
+
+
+@pytest.mark.unit
+def test_summary_keeps_known_usage_and_marks_incomplete_coverage():
+    cb = NodeTimingCallback()
+    for response in (_result(12, 7),
+                     LLMResult(generations=[[ChatGeneration(message=AIMessage(content="a"))]])):
+        run = uuid.uuid4()
+        cb.on_chat_model_start({}, [[]], run_id=run, metadata={"langgraph_node": "Bull"})
+        cb.on_llm_end(response, run_id=run)
+
+    [bull] = list(cb.summary().values())
+    assert bull["calls"] == 2
+    assert bull["input_tokens"] == 12 and bull["output_tokens"] == 7
+    assert bull["input_usage_calls"] == 1 and bull["output_usage_calls"] == 1
+    assert bull["input_usage_complete"] is False and bull["output_usage_complete"] is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("partial_usage", "expected_input", "expected_output"),
+    [({"input_tokens": 17}, 17, None), ({"output_tokens": 9}, None, 9)],
+)
+def test_partial_provider_usage_preserves_known_counts(
+    partial_usage, expected_input, expected_output
+):
+    message = AIMessage(
+        content="answer",
+        response_metadata={"opencode_go_usage": partial_usage},
+    )
+    response = LLMResult(generations=[[ChatGeneration(message=message)]])
+    cb = NodeTimingCallback()
+    run = uuid.uuid4()
+    cb.on_chat_model_start({}, [[]], run_id=run, metadata={"langgraph_node": "Bull"})
+    cb.on_llm_end(response, run_id=run)
+
+    [bull] = list(cb.summary().values())
+    assert cb.calls[0]["input_tokens"] == expected_input
+    assert cb.calls[0]["output_tokens"] == expected_output
+    assert bull["input_tokens"] == (expected_input or 0)
+    assert bull["output_tokens"] == (expected_output or 0)
+    assert bull["input_usage_calls"] == (expected_input is not None)
+    assert bull["output_usage_calls"] == (expected_output is not None)
+    assert bull["input_usage_complete"] is (expected_input is not None)
+    assert bull["output_usage_complete"] is (expected_output is not None)
+
+
 # --- through a LangGraph graph --------------------------------------------------------------
 
 

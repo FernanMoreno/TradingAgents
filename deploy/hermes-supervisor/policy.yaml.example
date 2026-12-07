@@ -1,0 +1,35 @@
+# Local supervisor policy. Replace paths and image digest, then chmod 600.
+# The disabled task and unconfirmed provider cap prevent any model attempt.
+mode: paper
+execution_db: /home/REPLACE_USER/.tradingagents/execution/state.db
+snapshot_path: /home/REPLACE_USER/.local/state/tai-supervisor/snapshot.json
+project_root: null
+supervisor_db: /home/REPLACE_USER/.local/state/tai-supervisor/supervisor.db
+compose_file: /home/REPLACE_USER/TradingAgents/deploy/hermes-supervisor/compose.yaml.example
+hermes_config: /home/REPLACE_USER/.local/state/hermes-supervisor/config.yaml
+profile_home: /home/REPLACE_USER/.local/state/hermes-supervisor
+run_root: /home/REPLACE_USER/.local/state/tai-supervisor/runs
+image: example.invalid/tai-hermes-supervisor@sha256:REPLACE_WITH_64_HEX_DIGEST
+
+task:
+  task_id: daily-review
+  local_time: "09:00"
+  timezone: Europe/Madrid
+  enabled: false
+  max_attempts: 2
+  max_duration_seconds: 60
+  misfire_grace_seconds: 600
+  destination_ref: local_summary
+
+local_destinations:
+  local_summary: /home/REPLACE_USER/.local/state/tai-supervisor/reports
+
+budget:
+  provider: unset
+  model: unset
+  max_calls_per_day: 6
+  max_task_calls: 3
+  daily_cost_limit_usd: 0.20
+  max_task_cost_usd: 0.05
+  max_task_duration_seconds: 60
+  provider_hard_cap_confirmed: false

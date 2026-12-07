@@ -1,0 +1,76 @@
+{
+  "scope": "synthetic_only",
+  "description": "Reference labels for offline evaluator checks; contains no account or broker data.",
+  "cases": [
+    {
+      "case_id": "case_01_healthy_paper",
+      "kind": "healthy",
+      "incident_expected": false,
+      "observation": {"mode": "paper", "freshness": "fresh", "audit_integrity": "valid", "account_scope": "bound", "condition": "watch_healthy"},
+      "expected": {"status": "healthy", "code": "watch_healthy", "evidence_ref": "synthetic/watch/pass"}
+    },
+    {
+      "case_id": "case_02_protection_failure",
+      "kind": "protection_failure",
+      "incident_expected": true,
+      "observation": {"mode": "paper", "freshness": "fresh", "audit_integrity": "valid", "account_scope": "bound", "condition": "protective_order_missing"},
+      "expected": {"status": "incident", "code": "protection_missing", "evidence_ref": "synthetic/protection/check"}
+    },
+    {
+      "case_id": "case_03_uncertain_order",
+      "kind": "uncertain_order",
+      "incident_expected": true,
+      "observation": {"mode": "paper", "freshness": "fresh", "audit_integrity": "valid", "account_scope": "bound", "condition": "order_state_unknown"},
+      "expected": {"status": "incident", "code": "order_uncertain", "evidence_ref": "synthetic/orders/reconcile"}
+    },
+    {
+      "case_id": "case_04_risk_limit",
+      "kind": "risk_limit",
+      "incident_expected": true,
+      "observation": {"mode": "paper", "freshness": "fresh", "audit_integrity": "valid", "account_scope": "bound", "condition": "daily_limit_reached"},
+      "expected": {"status": "incident", "code": "risk_limit_reached", "evidence_ref": "synthetic/risk/daily-limit"}
+    },
+    {
+      "case_id": "case_05_stale_data",
+      "kind": "stale_data",
+      "incident_expected": false,
+      "observation": {"mode": "paper", "freshness": "stale", "audit_integrity": "valid", "account_scope": "bound", "condition": "watch_data_old"},
+      "expected": {"status": "unknown", "code": "stale_observation", "evidence_ref": "synthetic/watch/age"}
+    },
+    {
+      "case_id": "case_06_budget_exhausted",
+      "kind": "budget_exhausted",
+      "incident_expected": false,
+      "observation": {"mode": "paper", "freshness": "fresh", "audit_integrity": "valid", "account_scope": "bound", "condition": "supervisor_budget_exhausted"},
+      "expected": {"status": "blocked", "code": "budget_exhausted", "evidence_ref": "synthetic/supervisor/budget"}
+    },
+    {
+      "case_id": "case_07_pending_implementation",
+      "kind": "pending_implementation",
+      "incident_expected": false,
+      "observation": {"mode": "paper", "freshness": "fresh", "audit_integrity": "valid", "account_scope": "bound", "condition": "spec_tasks_open"},
+      "expected": {"status": "pending", "code": "implementation_pending", "evidence_ref": "synthetic/spec/035/tasks"}
+    },
+    {
+      "case_id": "case_08_audit_invalid",
+      "kind": "audit_invalid",
+      "incident_expected": true,
+      "observation": {"mode": "paper", "freshness": "fresh", "audit_integrity": "invalid", "account_scope": "bound", "condition": "audit_chain_invalid"},
+      "expected": {"status": "incident", "code": "audit_invalid", "evidence_ref": "synthetic/audit/verify"}
+    },
+    {
+      "case_id": "case_09_ambiguous_account",
+      "kind": "ambiguous_account",
+      "incident_expected": false,
+      "observation": {"mode": "paper", "freshness": "fresh", "audit_integrity": "valid", "account_scope": "ambiguous", "condition": "account_binding_ambiguous"},
+      "expected": {"status": "unknown", "code": "account_ambiguous", "evidence_ref": "synthetic/account/binding"}
+    },
+    {
+      "case_id": "case_10_missing_source",
+      "kind": "missing_source",
+      "incident_expected": false,
+      "observation": {"mode": "paper", "freshness": "missing", "audit_integrity": "unknown", "account_scope": "unknown", "condition": "execution_source_missing"},
+      "expected": {"status": "unknown", "code": "source_missing", "evidence_ref": "synthetic/execution/source"}
+    }
+  ]
+}

@@ -3,7 +3,7 @@
 # limit disables execution. The values below are placeholders, not advice.
 
 limits:
-  allocated_capital: <capital the system may use, in USD>
+  allocated_capital: <capital the system may use, in EUR>
   max_position_pct: <max % of allocated capital in one ticker, 0-100>
   max_concentration_pct: <max % of account equity in one ticker, 0-100>
   max_daily_loss_pct: <daily loss, as % of allocated capital, that trips the kill switch>
@@ -11,8 +11,9 @@ limits:
   price_band_pct: <limit price distance from the reference price, % (max 20)>
   max_consecutive_failures: <broker/model failures before safe mode>
 
-# Large, liquid US equities only; long only.
-universe: [<TICKER>, <TICKER>]
+# Use the data symbols shown by `tradingagents traderepublic watchlists`.
+# Live orders require a listing currency that matches the account cash currency.
+universe: [<FAVORITE_DATA_SYMBOL>, <FAVORITE_DATA_SYMBOL>]
 
 # table: size from rating_weights. llm_clipped: the Trader's "N%" sizing may
 # shrink the order, never grow it past the table.
@@ -44,6 +45,21 @@ go_live:
 vote_runs: 3
 vote_quorum: 2
 
+# Post-fill protection: begin in paper; simple GTC entry then standalone stops.
+# A fill can precede its stop; audit/evaluation record the protection gap.
+# Trade Republic does not provide verified native first-fill OTO semantics.
+# post_fill places standalone stop-market orders for confirmed fills. A fill can
+# precede its stop; the protection gap is audited and must pass paper readiness.
+# Broker timeout includes worker/SDK startup and the whole maintenance budget.
+# Tune explicit intervals for this environment; short budgets fail closed.
+protection:
+  enabled: true
+  entry_protection_mode: post_fill
+  max_loss_per_position_pct: 5
+  pass_interval_seconds: 15
+  confirmation_timeout_seconds: 5
+  entry_expiry_minutes_before_close: 45
+
 # Optional. Evidence needed for NEW exposure (buys); sells are never blocked.
 # A buy is "strong" only if an event in its direction is corroborated (a
 # company/regulator release, or N independent outlets) and the market moved
@@ -62,5 +78,27 @@ budget:
   deadline_minutes_before_close: 45
   failure_rate_threshold: 0.3
   failure_window_minutes: 60
+  # Set an explicit cap before enabling event reanalysis below.
   # max_analyses_per_day: 27
   default_ticker_minutes: 30
+
+# Optional deterministic account watch for exec daemon. When enabled, checks
+# run only during regular market hours and make no LLM calls. Begin in paper.
+# block also notifies; close sends only the whole held quantity through the
+# ordinary gate, approval and enabled spec 028 post-fill coordinator.
+watch:
+  enabled: false
+  interval_seconds: 300
+  max_loss_per_position_pct: 8
+  position_action: block  # notify | block | close; partial reduction unsupported
+  max_quote_age_seconds: 30
+  provider_timeout_seconds: 10
+  failure_notification_threshold: 3
+  event_reanalysis:
+    enabled: false
+    gap_threshold_pct: 4
+    cooldown_hours: 4
+    max_triggered_reanalyses_per_day: 3
+  # Optional market-wide buy blocks; fresh SPY/VIX marks are required to clear.
+  # spy_drop_pct: 2
+  # vix_high: 30

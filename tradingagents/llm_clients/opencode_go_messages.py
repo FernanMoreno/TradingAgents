@@ -363,18 +363,33 @@ class OpenCodeGoMessages(BaseChatModel):
 
         text = "".join(text_blocks)
         usage_metadata = None
+        reported_usage = {}
         usage = data.get("usage")
         if isinstance(usage, dict):
-            input_tokens = usage.get("input_tokens")
-            output_tokens = usage.get("output_tokens")
-            if isinstance(input_tokens, int) and isinstance(output_tokens, int):
-                total_tokens = usage.get("total_tokens", input_tokens + output_tokens)
-                if isinstance(total_tokens, int):
-                    usage_metadata = {
-                        "input_tokens": input_tokens,
-                        "output_tokens": output_tokens,
-                        "total_tokens": total_tokens,
-                    }
+            reported_usage = {
+                key: value
+                for key in ("input_tokens", "output_tokens", "total_tokens")
+                if type(value := usage.get(key)) is int and value >= 0
+            }
+            input_tokens = reported_usage.get("input_tokens")
+            output_tokens = reported_usage.get("output_tokens")
+            if input_tokens is not None and output_tokens is not None:
+                total_tokens = reported_usage.get("total_tokens", input_tokens + output_tokens)
+                usage_metadata = {
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": total_tokens,
+                }
+        response_metadata = {
+            "id": data.get("id"),
+            "model": data.get("model"),
+            "stop_reason": data.get("stop_reason"),
+        }
+        if usage_metadata is None and reported_usage:
+            # LangChain requires input, output, and total together in usage_metadata.
+            # Keep provider-reported partial numeric counts so timing can measure
+            # known fields without claiming missing fields are zero.
+            response_metadata["opencode_go_usage"] = reported_usage
         message = AIMessage(
             content=text,
             additional_kwargs=(
@@ -382,11 +397,7 @@ class OpenCodeGoMessages(BaseChatModel):
                 if preserved_blocks
                 else {}
             ),
-            response_metadata={
-                "id": data.get("id"),
-                "model": data.get("model"),
-                "stop_reason": data.get("stop_reason"),
-            },
+            response_metadata=response_metadata,
             tool_calls=tool_calls,
             usage_metadata=usage_metadata,
         )

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -45,11 +46,18 @@ def _fresh(path: Path, ttl: float) -> bool:
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temp.write_text(text, encoding="utf-8")
-    os.replace(temp, path)
-    stamp = _now()
-    os.utime(path, (stamp, stamp))
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(text)
+        os.replace(temp, path)
+        stamp = _now()
+        os.utime(path, (stamp, stamp))
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def cached_json(namespace: str, key: tuple, compute: Callable[[], Any], ttl: float,

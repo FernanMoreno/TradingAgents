@@ -120,7 +120,7 @@ def _parallel_run(tmp_path, config, tickers, run_id="exec-2026-09-28"):
         graph = _Graph()
         return lambda t: run_ticker(graph, t, "2026-09-28", config, broker, store, audit,
                                     run_id=run_id, reference_price=lambda _t: 100.0,
-                                    evidence_fn=_strong, hold_lease=False)
+                                    evidence_fn=_strong, hold_lease=False, now=lambda: 1_800_000_000)
 
     summary = run_universe_parallel(tickers, make, workers=4, market_open=None, audit=audit)
     return summary, store, audit, broker
@@ -133,7 +133,8 @@ def test_daily_order_limit_holds_under_concurrency(tmp_path):
     states = [o.state for _, o in summary.results]
     assert states.count(IntentState.SUBMITTED) == 2
     assert len(broker.orders) == 2
-    assert store.orders_sent_on("2026-09-28") == 2
+    assert store.orders_sent_on("2027-01-15") == 2
+    assert store.orders_sent_on("2026-09-28") == 0
 
 
 @pytest.mark.unit

@@ -2,18 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 
+from tradingagents.execution.audit_integrity import _GENESIS, _digest, verify_chain
 from tradingagents.execution.store import ExecutionStore
-
-_GENESIS = "0" * 64
-
-
-def _digest(prev_hash: str, at: float, event_type: str, intent_id: str | None, payload_json: str) -> str:
-    material = json.dumps([prev_hash, at, event_type, intent_id, payload_json], separators=(",", ":"))
-    return hashlib.sha256(material.encode()).hexdigest()
 
 
 class AuditLog:
@@ -35,15 +28,9 @@ class AuditLog:
 
     def verify(self) -> tuple[bool, int | None]:
         """(True, None) when the chain is intact, else (False, first bad seq)."""
-        prev_hash = _GENESIS
         with self.store.connect() as conn:
             rows = conn.execute("SELECT * FROM audit ORDER BY seq").fetchall()
-        for row in rows:
-            expected = _digest(prev_hash, row["at"], row["type"], row["intent_id"], row["payload_json"])
-            if row["prev_hash"] != prev_hash or row["hash"] != expected:
-                return False, row["seq"]
-            prev_hash = row["hash"]
-        return True, None
+        return verify_chain(rows)
 
     def events(self, intent_id: str | None = None) -> list[dict]:
         query, args = "SELECT * FROM audit", ()

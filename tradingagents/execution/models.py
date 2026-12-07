@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+TERMINAL_ORDER_STATUSES = frozenset({"filled", "canceled", "expired", "rejected", "replaced"})
 
 
 class OrderSide(str, Enum):
@@ -30,11 +33,23 @@ class OrderIntent(BaseModel):
     client_order_id: str
     run_id: str
     ticker: str
+    # Trade Republic orders are keyed by broker identity; ticker remains the
+    # strategy/data symbol used by the existing risk and analysis layers.
+    instrument_isin: str | None = Field(default=None, pattern=r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
+    exchange_id: str | None = Field(default=None, pattern=r"^[A-Z0-9]{2,8}$")
     trade_date: str
+    # Actual UTC submission day; analysis date and deterministic IDs stay intact.
+    execution_date: str | None = None
     side: OrderSide
     qty: int = Field(ge=0)
+    order_type: Literal["limit", "market"] = "limit"
+    # For market orders this is the risk/reference bound used for sizing and
+    # final quote revalidation; it is not sent to the venue as a limit price.
     limit_price: float = Field(gt=0)
     reference_price: float = Field(gt=0)
+    entry_protection_mode: Literal["native_first_fill", "post_fill"] | None = None
+    exit_protection_mode: Literal["serial_ioc", "serial_cancel"] | None = None
+    stop_loss_price: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     rating: str
     sizing_source: str
     mode: str
@@ -51,18 +66,28 @@ class OrderIntent(BaseModel):
     vote_agreement: float | None = None
 
 
-class BrokerSnapshot(BaseModel):
-    """The broker's account at one instant; the only source of truth for holdings."""
+class ProtectionCapabilities(BaseModel):
+    position_stops: bool = False
+    native_oto: bool = False
+    first_fill_protected: bool = False
+    atomic_protected_exit: bool = False
+    # API protocol support only; individual accounts may still reject IOC.
+    ioc_limit_exit: bool = False
+    # A GFD limit/market order can close only after owned stops are canceled;
+    # the coordinator cancels its remainder and restores coverage.
+    single_order_exit: bool = False
 
-    cash: float
-    equity: float
-    day_pl: float = 0.0
-    positions: dict[str, float] = Field(default_factory=dict)
-    market_open: bool
-    account_mode: str
 
-    def position_qty(self, ticker: str) -> float:
-        return self.positions.get(ticker.strip().upper(), 0.0)
+class StopSpec(BaseModel):
+    client_order_id: str = Field(min_length=1)
+    account_key: str = Field(min_length=1)
+    mode: Literal["paper", "live"]
+    symbol: str = Field(min_length=1)
+    instrument_isin: str | None = Field(default=None, pattern=r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
+    exchange_id: str | None = Field(default=None, pattern=r"^[A-Z0-9]{2,8}$")
+    qty: int = Field(gt=0, strict=True)
+    stop_price: float = Field(gt=0, allow_inf_nan=False)
+    time_in_force: Literal["gtc"] = "gtc"
 
 
 class BrokerOrder(BaseModel):
@@ -70,8 +95,127 @@ class BrokerOrder(BaseModel):
     client_order_id: str
     status: str
     filled_qty: float = 0.0
+    # Optional for historical acknowledgement compatibility.
+    symbol: str | None = None
+    instrument_isin: str | None = None
+    exchange_id: str | None = None
+    side: OrderSide | None = None
+    qty: float | None = None
+    limit_price: float | None = None
+
+    order_type: str | None = None
+    stop_price: float | None = None
+    time_in_force: str | None = None
+    parent_order_id: str | None = None
+    order_class: str | None = None
+    protection_active: bool | None = None
+    filled_avg_price: float | None = None
+    filled_at: float | None = None
+    canceled_at: float | None = None
+    activated_at: float | None = None
+    legs: list[BrokerOrder] = Field(default_factory=list)
+
+
+class BrokerSnapshot(BaseModel):
+    """Broker holdings and outstanding commitments; None means unavailable."""
+
+    cash: float
+    equity: float
+    day_pl: float = 0.0
+    positions: dict[str, float] = Field(default_factory=dict)
+    position_values: dict[str, float] | None = None
+    open_orders: list[BrokerOrder] | None = None
+    market_open: bool
+    account_mode: str
+    currency: str = "USD"
+    account_key: str | None = None
+    position_avg_prices: dict[str, float] | None = None
+    observed_at: float | None = None
+
+    def position_qty(self, ticker: str) -> float:
+        return self.positions.get(ticker.strip().upper(), 0.0)
 
 
 class MarketClock(BaseModel):
     is_open: bool
     next_close: float | None = None    # epoch seconds of the next close, when the broker says
+
+
+class EquityMarketMark(BaseModel):
+    """Timestamped stock quote used for deterministic risk decisions."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    symbol: str = Field(min_length=1)
+    bid: float = Field(gt=0)
+    ask: float = Field(gt=0)
+    observed_at: float = Field(gt=0)
+    source: str = Field(min_length=1)
+    previous_close: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _valid_quote(self):
+        if self.symbol != self.symbol.strip().upper():
+            raise ValueError("equity market mark symbol must be canonical uppercase")
+        if not self.source.strip():
+            raise ValueError("equity market mark source is required")
+        if self.ask < self.bid:
+            raise ValueError("equity market mark ask cannot be below bid")
+        return self
+
+
+class VixMarketMark(BaseModel):
+    """Timestamped intraday VIX observation; never sourced from a daily close."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    symbol: str = Field(default="^VIX", min_length=1)
+    value: float = Field(gt=0)
+    observed_at: float = Field(gt=0)
+    source: str = Field(default="yfinance", min_length=1)
+
+    @model_validator(mode="after")
+    def _valid_vix(self):
+        if self.symbol != "^VIX":
+            raise ValueError("VIX market mark symbol must be ^VIX")
+        if not self.source.strip():
+            raise ValueError("VIX market mark source is required")
+        return self
+
+
+class StockMarketSnapshot(BaseModel):
+    """A request-scoped set of normalized stock market marks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    quotes: dict[str, EquityMarketMark]
+
+    @model_validator(mode="after")
+    def _keys_match_symbols(self):
+        if any(key != key.strip().upper() or key != mark.symbol
+               for key, mark in self.quotes.items()):
+            raise ValueError("stock market snapshot keys must match canonical quote symbols")
+        return self
+
+
+class MarketDataSnapshot(BaseModel):
+    """Validated marks and per-symbol skip reasons for one watch pass."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    quotes: dict[str, EquityMarketMark]
+    vix: VixMarketMark | None = None
+    errors: dict[str, Literal[
+        "missing", "stale", "future", "invalid", "unavailable", "timeout",
+        "previous_close_missing",
+    ]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _valid_error_keys(self):
+        import re
+
+        equity_symbol = re.compile(r"^[A-Z]{1,5}(\.[A-Z])?$")
+        if any(key != "^VIX" and not equity_symbol.fullmatch(key)
+               for key in self.errors):
+            raise ValueError("market data error keys must be canonical symbols")
+        return self

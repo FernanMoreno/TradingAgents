@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from importlib import metadata
 from pathlib import Path
@@ -119,25 +121,41 @@ def _fetch_json(url: str) -> dict:
         raise VendorRateLimitError("SEC EDGAR returned an unreadable response") from exc
 
 
-def _cached_json(url: str, name: str) -> dict:
+def _cached_json(url: str, name: str, *, max_age_seconds: float = _CACHE_TTL_SECONDS) -> dict:
     """Disk-cached EDGAR JSON, parsed once per run."""
     from .stockstats_utils import run_memo
 
-    return run_memo(("edgar_json", name), lambda: _cached_json_uncached(url, name))[0]
-
-
-def _cached_json_uncached(url: str, name: str) -> dict:
     path = Path(get_config()["data_cache_dir"]) / "sec_edgar" / name
-    if path.exists() and time.time() - path.stat().st_mtime < _CACHE_TTL_SECONDS:
+    try:
+        cache_version = path.stat().st_mtime_ns
+    except OSError:
+        cache_version = None
+    return run_memo(
+        ("edgar_json", name, float(max_age_seconds), cache_version),
+        lambda: _cached_json_uncached(url, name, max_age_seconds=max_age_seconds),
+    )[0]
+
+
+def _cached_json_uncached(url: str, name: str, *,
+                          max_age_seconds: float = _CACHE_TTL_SECONDS) -> dict:
+    if (isinstance(max_age_seconds, bool) or not isinstance(max_age_seconds, (int, float))
+            or not math.isfinite(max_age_seconds) or max_age_seconds <= 0):
+        raise ValueError("SEC cache max age must be positive")
+    path = Path(get_config()["data_cache_dir"]) / "sec_edgar" / name
+    try:
+        age = time.time() - path.stat().st_mtime
+    except OSError:
+        age = None
+    if age is not None and 0 <= age < max_age_seconds:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except ValueError:
             pass  # a truncated file is a miss, not a failure
     data = _fetch_json(url)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(temp, path)
+    from .daily_cache import _write
+
+    _write(path, json.dumps(data))
     return data
 
 
@@ -168,6 +186,69 @@ _8K_ITEMS = {
     "8.01": "Other Events",
     "9.01": "Financial Statements and Exhibits",
 }
+
+
+@dataclass(frozen=True)
+class SecFiling:
+    """Minimal structured identity for a recent 8-K or amendment."""
+
+    accession: str
+    form: str
+    filing_date: str
+    accepted_at: float
+    item_codes: tuple[str, ...]
+    link: str
+
+
+def fetch_recent_8k_filings(ticker: str, *, after: float | None = None,
+                            max_age_seconds: float = _CACHE_TTL_SECONDS) -> list[SecFiling]:
+    """Return recent 8-K/8-K/A records after an optional UTC acceptance watermark.
+
+    Event polling supplies a cache age no greater than the watch interval. The
+    refreshed submissions artifact remains shared with ``fetch_8k_items`` so a
+    subsequent ordinary news-evidence lookup can reuse the newly visible filing.
+    """
+    cik = cik_for(ticker)
+    if cik is None:
+        return []
+    recent = _cached_json(
+        _SUBMISSIONS_URL.format(cik=cik), f"submissions_{cik}.json",
+        max_age_seconds=max_age_seconds,
+    )
+    recent = (recent.get("filings") or {}).get("recent") or {}
+    forms = recent.get("form") or []
+    filings = []
+    for index, form in enumerate(forms):
+        if form not in _8K_FORMS:
+            continue
+        try:
+            acceptance = recent["acceptanceDateTime"][index]
+            accepted = datetime.fromisoformat(acceptance.replace("Z", "+00:00"))
+            if accepted.tzinfo is None:
+                continue
+            accepted_at = accepted.timestamp()
+            accession = recent["accessionNumber"][index]
+            filing_date = recent["filingDate"][index]
+            primary_document = recent["primaryDocument"][index]
+        except (IndexError, KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if after is not None and accepted_at <= after:
+            continue
+        if not isinstance(accession, str) or not accession.strip():
+            continue
+        plain_accession = accession.replace("-", "")
+        if not plain_accession.isdigit():
+            continue
+        raw_items = (recent.get("items") or [""] * len(forms))[index]
+        item_codes = tuple(code.strip() for code in (raw_items or "").split(",")
+                           if code.strip())
+        link = (f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/"
+                f"{plain_accession}/{primary_document}")
+        filings.append(SecFiling(
+            accession=accession, form=form, filing_date=filing_date,
+            accepted_at=accepted_at, item_codes=item_codes, link=link,
+        ))
+    return filings
 
 
 def fetch_8k_items(ticker: str, start_date: str, end_date: str) -> list:

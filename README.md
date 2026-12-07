@@ -263,11 +263,15 @@ An interface will appear showing results as they load, letting you track the age
   <img src="assets/cli/cli_transaction.png" width="100%" style="display: inline-block; margin: 0 2%;">
 </p>
 
-## Order Execution (paper by default)
+## Trade Republic and Order Execution
 
-`tradingagents exec` sends gated orders to Alpaca, with human approval, a kill
-switch, an audit ledger and a news-evidence defense against fake news. See
-[docs/execution.md](docs/execution.md).
+`tradingagents traderepublic` reads account data, favorites, quotes and candles,
+calculates indicators, and stages order requests. Live orders use the existing
+risk gate, audit ledger, kill switch and exact human approval queue. Install
+`.[execution,traderepublic]`; see [docs/execution.md](docs/execution.md).
+MCP clients can launch `tradingagents-traderepublic-mcp`; its order request tool
+only queues an intent. Approve that intent with `tradingagents exec queue
+approve <intent_id>` before the execution daemon can send it.
 
 ## TradingAgents Package
 

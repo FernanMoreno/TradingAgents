@@ -1,0 +1,34 @@
+{
+  "provider": "test-provider",
+  "model": "test-model",
+  "api_calls": 2,
+  "estimated_cost_usd": 0.02,
+  "input_tokens": 100,
+  "output_tokens": 30,
+  "cache_read_tokens": 10,
+  "cache_write_tokens": 5,
+  "reasoning_tokens": 5,
+  "total_tokens": 130,
+  "auxiliary": {
+    "api_calls": 1,
+    "estimated_cost_usd": 0.005,
+    "input_tokens": 10,
+    "output_tokens": 5,
+    "cache_read_tokens": 1,
+    "cache_write_tokens": 1,
+    "reasoning_tokens": 1,
+    "total_tokens": 15,
+    "by_task": {"title": {"api_calls": 1}}
+  },
+  "total_including_auxiliary": {
+    "api_calls": 3,
+    "estimated_cost_usd": 0.025,
+    "total_tokens": 145
+  },
+  "completed": true,
+  "failed": false,
+  "partial": false,
+  "interrupted": false,
+  "turn_exit_reason": null,
+  "session_id": "synthetic-session-id"
+}

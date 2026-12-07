@@ -16,11 +16,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from statistics import median
+from zoneinfo import ZoneInfo
 
 from tradingagents.execution.config import ExecutionConfig, RunBudget
 
 QUOTA_ERROR = "OpenCodeGoQuotaError"
 _MIN_SAMPLES = 3
+_NEW_YORK = ZoneInfo("America/New_York")
 
 
 @dataclass
@@ -53,6 +55,68 @@ def estimate_ticker_seconds(events: list[dict], default: float) -> float:
     return float(median(slowest)) if slowest else float(default)
 
 
+def new_york_session_date(at: float) -> str:
+    """The civil date used for market-session analysis accounting."""
+    if (isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at)):
+        raise ValueError("analysis timestamp must be finite")
+    return datetime.fromtimestamp(at, _NEW_YORK).date().isoformat()
+
+
+def analyses_on_session(events: list[dict], session_date: str) -> int:
+    """Count every analysis unit already started in one New York session."""
+    return sum(
+        1 for event in events
+        if event.get("type") == "analysis_started"
+        and new_york_session_date(event["at"]) == session_date
+    )
+
+
+def daily_plan_reserve_remaining(events: list[dict], session_date: str,
+                                 plan_order: list[str], vote_runs: int,
+                                 run_id: str) -> int:
+    """Unstarted vote units reserved for the current daily run plan.
+
+    Legacy analysis events without an ``origin`` or ``run_id`` are treated as
+    daily starts, conservatively consuming the matching planned ticker's reserve.
+    """
+    if vote_runs <= 0:
+        raise ValueError("vote_runs must be positive")
+    tickers = list(dict.fromkeys(t.strip().upper() for t in plan_order if t.strip()))
+    started: dict[str, int] = defaultdict(int)
+    eligible = set(tickers)
+    for event in events:
+        if event.get("type") != "analysis_started":
+            continue
+        if new_york_session_date(event["at"]) != session_date:
+            continue
+        payload = event.get("payload") or {}
+        ticker = str(payload.get("ticker") or "").strip().upper()
+        if ticker not in eligible:
+            continue
+        if payload.get("origin") not in (None, "daily"):
+            continue
+        if payload.get("run_id") not in (None, run_id):
+            continue
+        started[ticker] += 1
+    return sum(max(0, vote_runs - min(vote_runs, started[ticker])) for ticker in tickers)
+
+
+def event_budget_decision(*, cap: int, used_analyses: int, vote_runs: int,
+                          daily_reserve_remaining: int, event_jobs_started: int,
+                          max_event_jobs: int) -> tuple[bool, str | None]:
+    """Admit only a full vote set that fits after daily plan reservation."""
+    if min(cap, vote_runs, max_event_jobs) <= 0 or min(
+            used_analyses, daily_reserve_remaining, event_jobs_started) < 0:
+        raise ValueError("analysis budget values are invalid")
+    if event_jobs_started >= max_event_jobs:
+        return False, "event_job_cap"
+    if used_analyses + vote_runs > cap:
+        return False, "daily_cap"
+    if used_analyses + vote_runs + daily_reserve_remaining > cap:
+        return False, "daily_plan_reserved"
+    return True, None
+
+
 class RunGovernor:
     """Admits tickers while there is time, quota and provider health for them."""
 
@@ -64,6 +128,11 @@ class RunGovernor:
         self._active, self._quota = 0, False
         self._samples: list[tuple[float, bool]] = []
         self._cond = threading.Condition()
+
+    def quota_exhausted(self) -> bool:
+        """Shared terminal stop checked before starting every admitted analysis."""
+        with self._cond:
+            return self._quota
 
     def limit(self) -> int:
         with self._cond:
@@ -115,10 +184,10 @@ class RunGovernor:
 
 
 def usage_by_day(events: list[dict]) -> list[dict]:
-    """Analyses, minutes, tokens and failures per local day, from the audit ledger."""
+    """Analyses, minutes, tokens and failures per New York session date."""
     days: dict[str, dict] = defaultdict(lambda: {"analyses": 0, "minutes": 0.0, "tokens": 0, "failures": 0})
     for e in events:
-        day = days[datetime.fromtimestamp(e["at"]).strftime("%Y-%m-%d")]
+        day = days[new_york_session_date(e["at"])]
         p = e["payload"]
         if e["type"] == "analysis_started":
             day["analyses"] += 1
@@ -129,7 +198,7 @@ def usage_by_day(events: list[dict]) -> list[dict]:
         elif e["type"] == "ticker_error":
             day["failures"] += 1
         elif e["type"] == "vote":
-            day["failures"] += sum(1 for r in p.get("runs", []) if r.get("error"))
+            day["failures"] += sum(1 for r in p.get("runs", []) if r.get("error") and not r.get("skipped"))
     return [{"date": d, **v} for d, v in sorted(days.items())]
 
 

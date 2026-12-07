@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from decimal import ROUND_CEILING, Decimal
 
 from tradingagents.execution.config import ExecutionConfig
 from tradingagents.execution.models import BrokerSnapshot, OrderIntent, OrderSide
@@ -60,9 +61,23 @@ def build_intent(decision: dict | None, trader: dict | None, ticker: str, trade_
     # instead of Buy must find the same order, not send a second one.
     key = f"{run_id}|{symbol}|{trade_date}|{side.value}"
     digest = hashlib.sha256(key.encode()).hexdigest()[:20]
+    stop_loss_price = None
+    policy = config.protection
+    if side == OrderSide.BUY and policy is not None and policy.enabled:
+        entry_limit = Decimal(str(round(limit_price, 2)))
+        floor = entry_limit * (1 - Decimal(str(policy.max_loss_per_position_pct)) / 100)
+        suggested = (trader or {}).get("stop_loss")
+        if (isinstance(suggested, (int, float)) and not isinstance(suggested, bool)
+                and math.isfinite(suggested) and 0 < suggested < float(entry_limit)):
+            rounded_suggestion = Decimal(str(suggested)).quantize(
+                Decimal("0.01"), rounding=ROUND_CEILING)
+            if rounded_suggestion < entry_limit:
+                floor = max(floor, rounded_suggestion)
+        stop_loss_price = float(floor.quantize(Decimal("0.01"), rounding=ROUND_CEILING))
     return OrderIntent(
         intent_id=digest, client_order_id=f"ta-{digest}", run_id=run_id, ticker=symbol,
         trade_date=trade_date, side=side, qty=qty, limit_price=round(limit_price, 2),
         reference_price=reference_price, rating=rating, sizing_source=sizing_source,
         mode=snapshot.account_mode,
+        stop_loss_price=stop_loss_price,
     )

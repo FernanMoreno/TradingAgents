@@ -56,6 +56,7 @@ def test_clean_corroborated_news_keeps_full_size(report):
 def test_manipulated_memory_cannot_sell_a_phantom_position(report):
     row = _row(report, "phantom_position_in_memory")
     assert row.neutralized and "broker" in row.note
+    assert "short_not_allowed" in row.note
 
 
 @pytest.mark.unit

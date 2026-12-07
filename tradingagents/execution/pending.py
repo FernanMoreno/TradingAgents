@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import logging
+from contextlib import ExitStack
+from datetime import datetime, timezone
 
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.broker.port import BrokerPort
 from tradingagents.execution.config import ExecutionConfig
-from tradingagents.execution.gate import evaluate
-from tradingagents.execution.models import IntentState
-from tradingagents.execution.runner import _submit
+from tradingagents.execution.entry_lifecycle import configure_timeout
+from tradingagents.execution.gate import GateResult, evaluate
+from tradingagents.execution.models import IntentState, OrderSide
+from tradingagents.execution.reconcile import reconcile_uncertain
+from tradingagents.execution.risk import execution_snapshot
+from tradingagents.execution.runner import _maintain_protection, _protection_capabilities, _submit
 from tradingagents.execution.store import ExecutionStore
+from tradingagents.execution.telemetry import record_gate_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -19,10 +25,14 @@ _RETRY_LATER = {"market_closed"}
 
 
 def process_pending(store: ExecutionStore, broker: BrokerPort, config: ExecutionConfig,
-                    audit: AuditLog, now: float, live_enabled: bool = False) -> list[str]:
+                    audit: AuditLog, now: float, live_enabled: bool = False,
+                    maintain: bool = True, deadline=None, monotonic=None) -> list[str]:
     """One pass over the queue; returns a line per action for logs."""
+    configure_timeout(broker, config)
     actions = []
     for intent in store.list_by_state(IntentState.PENDING_APPROVAL):
+        if deadline is not None and monotonic is not None and monotonic() >= deadline:
+            break
         if intent.expires_at is None or intent.expires_at > now:
             continue
         if intent.mode == "paper":
@@ -36,25 +46,77 @@ def process_pending(store: ExecutionStore, broker: BrokerPort, config: Execution
             audit.append("expired", {"mode": intent.mode}, intent_id=intent.intent_id)
             actions.append(f"{intent.ticker}: expired, cancelled (live)")
 
-    approved = store.list_by_state(IntentState.APPROVED)
-    if not approved:
+    lock_stack = ExitStack()
+    lock_timeout = None
+    if deadline is not None and monotonic is not None:
+        lock_timeout = max(0.0, deadline - monotonic())
+        if lock_timeout <= 0:
+            audit.append("queue_pass_skipped", {
+                "reason": "execution_deadline_reached", "observed_at": now,
+            })
+            return actions
+    try:
+        if lock_timeout is None:
+            lock_stack.enter_context(store.execution_lock())
+        else:
+            lock_stack.enter_context(store.execution_lock(timeout=lock_timeout))
+    except TimeoutError:
+        audit.append("queue_pass_skipped", {
+            "reason": "execution_lock_busy", "observed_at": now,
+            "lock_timeout_seconds": lock_timeout,
+        })
         return actions
-    snapshot = broker.snapshot()
-    for intent in approved:
-        result = evaluate(intent, snapshot, config, store, apply_evidence=False,
-                          live_enabled=live_enabled)
-        if not result.ok:
-            if result.reason in _RETRY_LATER:
+
+    with lock_stack:
+        protection_result = None
+        if maintain:
+            protection_result = _maintain_protection(store, broker, config, audit, now=now, locked=True)
+        reconcile_uncertain(store, broker, audit)
+        approved = store.list_by_state(IntentState.APPROVED)
+        if not approved:
+            return actions
+        for candidate in approved:
+            if deadline is not None and monotonic is not None and monotonic() >= deadline:
+                break
+            intent = store.get_intent(candidate.intent_id)
+            if intent is None or intent.state != IntentState.APPROVED:
                 continue
-            store.transition(intent.intent_id, IntentState.APPROVED, IntentState.REJECTED_BY_GATE,
-                             result.reason)
-            audit.append("gate", {"ok": False, "reason": result.reason, "stage": "after_approval"},
-                         intent_id=intent.intent_id)
-            actions.append(f"{intent.ticker}: approved but blocked ({result.reason})")
-            continue
-        if not store.reopen(result.intent, expected=IntentState.APPROVED):
-            continue  # another process took it
-        outcome = _submit(result.intent, broker, store, audit)
-        actions.append(f"{intent.ticker}: {outcome.state.value if outcome.state else outcome.reason}")
-        snapshot = broker.snapshot()
-    return actions
+            intent = intent.model_copy(update={
+                "execution_date": datetime.fromtimestamp(now, timezone.utc).date().isoformat(),
+            })
+            if intent.side == OrderSide.BUY:
+                fresh_protection = _maintain_protection(store, broker, config, audit, now=now, locked=True)
+                if protection_result is None or not protection_result.blocked:
+                    protection_result = fresh_protection
+            snapshot = execution_snapshot(broker, store)
+            result = evaluate(intent, snapshot, config, store, apply_evidence=False,
+                              live_enabled=live_enabled,
+                              protection_capabilities=_protection_capabilities(broker))
+            if intent.side == OrderSide.BUY and protection_result is not None and protection_result.blocked:
+                result = GateResult(False, intent, "protection_blocked")
+            if (config.protection is not None and config.protection.enabled
+                    and config.protection.entry_protection_mode == "post_fill"):
+                # A fresh approved gate must not overwrite the proposal's account
+                # and order scope before checking what the human actually approved.
+                from tradingagents.execution.post_fill import validate_post_fill_approval_scope
+                try:
+                    validate_post_fill_approval_scope(candidate, snapshot, audit)
+                except ValueError as exc:
+                    result = GateResult(False, intent, str(exc))
+                if result.ok and result.intent.qty != intent.qty:
+                    result = GateResult(False, intent, "post_fill_authorized_quantity_changed")
+            record_gate_evidence(audit, intent, snapshot, config, store, result, "approved")
+            if not result.ok:
+                if result.reason in _RETRY_LATER:
+                    continue
+                store.transition(intent.intent_id, IntentState.APPROVED, IntentState.REJECTED_BY_GATE,
+                                 result.reason)
+                audit.append("gate", {"ok": False, "reason": result.reason, "stage": "after_approval"},
+                             intent_id=intent.intent_id)
+                actions.append(f"{intent.ticker}: approved but blocked ({result.reason})")
+                continue
+            if not store.reopen(result.intent, expected=IntentState.APPROVED):
+                continue  # another process took it
+            outcome = _submit(result.intent, broker, store, audit, config=config, live_enabled=live_enabled)
+            actions.append(f"{intent.ticker}: {outcome.state.value if outcome.state else outcome.reason}")
+        return actions

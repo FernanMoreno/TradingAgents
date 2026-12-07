@@ -1,0 +1,26 @@
+# Copy into an isolated Hermes profile only after reviewing the deployment gate.
+# This example starts disabled and contains no provider, broker, or messaging secret.
+toolsets:
+  - mcp-tai
+
+agent:
+  max_turns: 2
+
+mcp_servers:
+  tai:
+    command: /opt/hermes/.venv/bin/python
+    args:
+      - /opt/tai-supervisor/mcp_server.py
+      - --snapshot
+      - /run/tai/snapshot.json
+    env: {}
+    enabled: false
+    timeout: 10
+    connect_timeout: 5
+    supports_parallel_tool_calls: false
+    trust: untrusted
+    tools:
+      include:
+        - get_tai_status
+      resources: false
+      prompts: false

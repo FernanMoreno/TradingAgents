@@ -70,7 +70,7 @@ def test_evidence_is_assessed_and_audited_for_buys(env):
     assert calls == ["buy"]
     assert outcome.intent.qty == 5  # default policy halves a weakly supported buy
     types = [e["type"] for e in audit.events(intent_id=outcome.intent.intent_id)]
-    assert types == ["decision", "evidence", "gate", "submitted"]
+    assert types == ["decision", "evidence", "gate_evidence", "gate", "submitted"]
 
 
 @pytest.mark.unit
@@ -100,7 +100,7 @@ def test_buy_decision_reaches_the_paper_broker_and_is_audited(env):
     assert outcome.state == IntentState.SUBMITTED
     assert broker.find_order(outcome.intent.client_order_id) is not None
     types = [e["type"] for e in audit.events(intent_id=outcome.intent.intent_id)]
-    assert types == ["decision", "evidence", "gate", "submitted"]
+    assert types == ["decision", "evidence", "gate_evidence", "gate", "submitted"]
     assert audit.verify() == (True, None)
 
 
@@ -111,6 +111,111 @@ def test_agents_see_the_broker_book_not_their_memory(env):
     graph = FakeGraph("Hold")
     _run(env, graph)
     assert graph.portfolios[0].position_in("AAPL").quantity == 3
+
+
+@pytest.mark.unit
+def test_llm_timing_audit_has_run_config_identity_and_no_prompt_text(env):
+    store, audit, broker = env
+    secret = "private prompt body"
+
+    class Timings:
+        def summary(self):
+            return {"Trader": {"calls": 2, "seconds": 0.01, "input_tokens": 10,
+                                "output_tokens": 4, "input_usage_calls": 1,
+                                "output_usage_calls": 1, "error_calls": 1}}
+
+    class TimedGraph(FakeGraph):
+        config = {"debate_mode": "parallel_first", "parallel_analysts": True,
+                  "digest_reports": True, "concise_reports": False}
+        last_llm_timings = Timings()
+
+    _run(env, TimedGraph("Hold"))
+    [event] = [e for e in audit.events() if e["type"] == "llm_timings"]
+    payload = event["payload"]
+    assert payload["ticker"] == "AAPL" and payload["trade_date"] == "2026-09-25"
+    assert payload["run_id"] == "run-1" and payload["execution_run_id"] == "run-1"
+    assert "digest=true|concise=false" in payload["config_tag"]
+    assert payload["elapsed_seconds"] >= 0
+    assert payload["by_node"]["Trader"]["error_calls"] == 1
+    assert secret not in str(event) and "prompt" not in str(event).lower()
+
+
+@pytest.mark.unit
+def test_vote_timings_are_aggregated_under_the_execution_run(env):
+    store, audit, broker = env
+
+    class Timings:
+        def summary(self):
+            return {"Bull": {"calls": 2, "seconds": 0.2, "input_tokens": 10,
+                              "output_tokens": 5, "input_usage_calls": 1,
+                              "error_calls": 1,
+                              "output_usage_calls": 1, "input_usage_complete": False,
+                              "output_usage_complete": False}}
+
+    class TimedGraph(FakeGraph):
+        config = {"debate_mode": "sequential", "parallel_analysts": False}
+        last_llm_timings = Timings()
+
+    config = CONFIG.model_copy(update={"vote_runs": 2, "vote_quorum": 2})
+    run_ticker(TimedGraph("Hold"), "AAPL", "2026-09-25", config, broker, store, audit,
+               run_id="vote-run", reference_price=lambda t: 100.0,
+               make_graph=lambda: TimedGraph("Hold"))
+
+    [event] = [e for e in audit.events() if e["type"] == "llm_timings"]
+    payload = event["payload"]
+    assert payload["run_id"] == "vote-run" and payload["execution_run_id"] == "vote-run"
+    assert payload["analysis_runs"] == 2 and payload["timing_runs"] == 2
+    assert payload["by_node"]["Bull"]["calls"] == 4
+    assert payload["by_node"]["Bull"]["error_calls"] == 2
+    assert payload["by_node"]["Bull"]["input_tokens"] == 20
+    assert payload["elapsed_seconds"] >= 0
+
+
+@pytest.mark.unit
+def test_gate_uses_a_fresh_broker_snapshot_after_analysis(env):
+    store, audit, broker = env
+    stages = {"analysis_done": False, "reference_done": False}
+    snapshots = []
+    original_snapshot = broker.snapshot
+
+    def snapshot():
+        if not stages["analysis_done"]:
+            stage = "before_analysis"
+        elif not stages["reference_done"]:
+            stage = "after_analysis"
+        else:
+            stage = "before_gate"
+        snapshots.append((stage, broker.cash))
+        return original_snapshot()
+
+    broker.snapshot = snapshot
+
+    class LateBuyGraph(FakeGraph):
+        def propagate(self, ticker, trade_date, portfolio=None):
+            stages["analysis_done"] = True
+            return super().propagate(ticker, trade_date, portfolio)
+
+    def reference_price(_ticker):
+        stages["reference_done"] = True
+        broker.cash = 100.0  # account changed after analysis and intent sizing
+        return 100.0
+
+    config = CONFIG.model_copy(update={
+        "evidence": CONFIG.evidence.model_copy(update={"enabled": False}),
+    })
+    outcome = run_ticker(
+        LateBuyGraph(), "AAPL", "2026-09-25", config, broker, store, audit,
+        run_id="fresh-gate", reference_price=reference_price,
+    )
+
+    assert snapshots == [
+        ("before_analysis", 10000.0),
+        ("after_analysis", 10000.0),
+        ("before_gate", 100.0),
+    ]
+    [gate] = [event["payload"] for event in audit.events() if event["type"] == "gate_evidence"]
+    assert gate["snapshot"]["cash"] == 100.0
+    assert outcome.reason == "insufficient_cash"
 
 
 @pytest.mark.unit

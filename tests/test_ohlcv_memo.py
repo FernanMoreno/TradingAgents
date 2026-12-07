@@ -145,6 +145,73 @@ def test_run_ticker_scopes_reference_price_and_evidence(tmp_path):
     assert su._memo.get() is None
 
 
+@pytest.mark.unit
+def test_cli_run_reuses_ohlcv_for_historical_reference_price(tmp_path, monkeypatch):
+    import time
+
+    from typer.testing import CliRunner
+
+    import cli.exec_commands as ec
+    from tradingagents.execution.broker.fake import FakeBroker
+    from tradingagents.graph import trading_graph
+
+    trade_date = "2026-01-12"
+    monkeypatch.setenv("TRADINGAGENTS_EXEC_HOME", str(tmp_path))
+    monkeypatch.setenv("TRADINGAGENTS_EXEC_MODE", "paper")
+    (tmp_path / "execution.yaml").write_text(
+        "limits: {allocated_capital: 10000, max_position_pct: 10, "
+        "max_concentration_pct: 25, max_daily_loss_pct: 2, max_orders_per_day: 5, "
+        "price_band_pct: 1, max_consecutive_failures: 3}\n"
+        "universe: [AAPL]\nsizing_mode: table\nrating_weights: {Buy: 1.0}\n"
+        "evidence: {enabled: false}\nconcurrency: 1\n",
+        encoding="utf-8",
+    )
+    reads = []
+
+    def load(symbol, date, fill_gaps=True):
+        reads.append((symbol, date, fill_gaps))
+        return pd.DataFrame({"Close": [100.0]})
+
+    monkeypatch.setattr(su, "_load_ohlcv", load)
+    monkeypatch.setattr("tradingagents.dataflows.utils.get_current_date", lambda: "2026-10-08")
+    monkeypatch.setattr(
+        ec, "_broker",
+        lambda live=False: FakeBroker(cash=10000, equity=10000, next_close=time.time() + 8 * 3600),
+    )
+    monkeypatch.setattr(ec, "_telegram", lambda _policy: (None, None))
+
+    class Graph:
+        config = {}
+
+        def propagate(self, ticker, requested_date, portfolio=None):
+            su.load_ohlcv(ticker, requested_date)
+            return {"final_decision_structured": {"rating": "Buy"},
+                    "trader_proposal_structured": None}, "Buy"
+
+    monkeypatch.setattr(trading_graph, "TradingAgentsGraph", lambda **_kwargs: Graph())
+    result = CliRunner().invoke(ec.exec_app, ["run", "--universe", "--date", trade_date])
+
+    assert result.exit_code == 0, result.output
+    assert reads == [("AAPL", trade_date, True)]
+
+
+@pytest.mark.unit
+def test_reference_price_loads_prices_when_no_run_memo_exists(monkeypatch):
+    import cli.exec_commands as ec
+
+    reads = []
+
+    def load(symbol, date, fill_gaps=True):
+        reads.append((symbol, date, fill_gaps))
+        return pd.DataFrame({"Close": [98.0, 101.5]})
+
+    monkeypatch.setattr(su, "_load_ohlcv", load)
+    monkeypatch.setattr("tradingagents.dataflows.utils.get_current_date", lambda: "2026-10-08")
+
+    assert ec._reference_price("AAPL") == 101.5
+    assert reads == [("AAPL", "2026-10-08", True)]
+
+
 # --- incremental download ---------------------------------------------------------------------
 
 

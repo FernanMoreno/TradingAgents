@@ -41,14 +41,26 @@ dev = [
 bedrock = [
     "langchain-aws>=1.5.0",
 ]
-# Order execution (spec 006): Alpaca broker adapter and YAML operator config.
+# YAML operator configuration used by execution.
 execution = [
-    "alpaca-py>=0.40",
+    "pyyaml>=6.0",
+]
+# Trade Republic session, websocket client, and dedicated MCP server.
+traderepublic = [
+    "websockets>=14",
+    "keyring>=25",
+    "mcp>=1.28,<2",
+    "pyyaml>=6.0",
+]
+# MCP adapter is optional; importing the core CLI does not require the SDK.
+supervisor = [
+    "mcp>=1.28,<2",
     "pyyaml>=6.0",
 ]
 
 [project.scripts]
 tradingagents = "cli.main:app"
+tradingagents-traderepublic-mcp = "tradingagents.traderepublic_mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["tradingagents*", "cli*"]

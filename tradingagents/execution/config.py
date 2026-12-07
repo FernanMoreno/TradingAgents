@@ -78,6 +78,67 @@ class RunBudget(BaseModel):
     default_ticker_minutes: float = Field(default=30.0, gt=0)
 
 
+class EventReanalysisPolicy(BaseModel):
+    """Deterministic event sources that may request a budgeted reanalysis."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    enabled: bool = False
+    gap_threshold_pct: float = Field(default=4.0, gt=0, le=100)
+    cooldown_hours: float = Field(default=4.0, gt=0, le=24 * 30)
+    max_triggered_reanalyses_per_day: int = Field(default=3, ge=1)
+
+
+class ProtectionPolicy(BaseModel):
+    """Explicit safety bounds for broker-resident position protection."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    enabled: bool
+    entry_protection_mode: Literal["native_first_fill", "post_fill"] = "native_first_fill"
+    max_loss_per_position_pct: float | None = Field(default=None, gt=0, lt=100, strict=True)
+    pass_interval_seconds: float | None = Field(default=None, gt=0, strict=True)
+    confirmation_timeout_seconds: float | None = Field(default=None, gt=0, strict=True)
+    entry_expiry_minutes_before_close: float | None = Field(default=None, ge=0, le=390, strict=True)
+
+    @model_validator(mode="after")
+    def _explicit_enabled_bounds(self):
+        if self.enabled:
+            for name in ("max_loss_per_position_pct", "pass_interval_seconds",
+                         "confirmation_timeout_seconds", "entry_expiry_minutes_before_close"):
+                if getattr(self, name) is None:
+                    raise ValueError(f"protection.{name} is required when protection is enabled")
+            if self.confirmation_timeout_seconds > self.pass_interval_seconds:
+                raise ValueError("protection confirmation timeout must fit the pass interval")
+        return self
+
+
+class WatchPolicy(BaseModel):
+    """Explicit opt-in controls for the deterministic execution watch."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    enabled: bool = False
+    interval_seconds: float = Field(default=300, gt=0)
+    max_loss_per_position_pct: float = Field(default=8, gt=0, le=100)
+    position_action: Literal["notify", "block", "close"] = "block"
+    max_quote_age_seconds: float | None = Field(default=None, gt=0)
+    provider_timeout_seconds: float | None = Field(default=None, gt=0)
+    failure_notification_threshold: int | None = Field(default=None, ge=1)
+    spy_drop_pct: float | None = Field(default=None, gt=0, le=100)
+    vix_high: float | None = Field(default=None, gt=0)
+    event_reanalysis: EventReanalysisPolicy | None = None
+
+    @model_validator(mode="after")
+    def _explicit_enabled_bounds(self):
+        if self.enabled:
+            for name in ("max_quote_age_seconds", "provider_timeout_seconds",
+                         "failure_notification_threshold"):
+                if getattr(self, name) is None:
+                    raise ValueError(f"watch.{name} is required when watch is enabled")
+        return self
+
+
 class ExecutionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -99,11 +160,23 @@ class ExecutionConfig(BaseModel):
     # Paper-period thresholds for live trading; absent means live stays refused.
     go_live: GoLiveCriteria | None = None
     budget: RunBudget = Field(default_factory=RunBudget)
+    # None preserves historical paper research; it never qualifies live protection.
+    protection: ProtectionPolicy | None = None
+    # None or disabled keeps deployments on the existing execution behavior.
+    watch: WatchPolicy | None = None
 
     @model_validator(mode="after")
     def _quorum_fits_runs(self):
         if self.vote_quorum > self.vote_runs:
             raise ValueError("vote_quorum cannot exceed vote_runs")
+        event_policy = self.watch.event_reanalysis if self.watch else None
+        if event_policy and event_policy.enabled:
+            if not self.watch.enabled:
+                raise ValueError("watch must be enabled when event reanalysis is enabled")
+            if self.budget.max_analyses_per_day is None:
+                raise ValueError(
+                    "budget.max_analyses_per_day is required when event reanalysis is enabled"
+                )
         return self
 
     @field_validator("universe")

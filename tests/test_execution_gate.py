@@ -28,8 +28,9 @@ def _config(**overrides):
 
 def _snap(**overrides):
     base = {"cash": 10000.0, "equity": 10000.0, "day_pl": 0.0, "positions": {},
-            "market_open": True, "account_mode": "paper"}
+            "market_open": True, "account_mode": "paper", "open_orders": []}
     base.update(overrides)
+    base.setdefault("position_values", {symbol: qty * 100 for symbol, qty in base["positions"].items()})
     return BrokerSnapshot(**base)
 
 

@@ -1,8 +1,10 @@
 # TradingAgents/graph/trading_graph.py
 
 import contextvars
+import hashlib
 import json
 import logging
+import math
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -396,14 +398,22 @@ class TradingAgentsGraph:
             if len(stock) <= holding_days or len(bench) <= holding_days:
                 return None, None, None, None
 
-            raw = float(
-                (stock["Close"].iloc[holding_days] - stock["Close"].iloc[0])
-                / stock["Close"].iloc[0]
-            )
-            bench_ret = float(
-                (bench["Close"].iloc[holding_days] - bench["Close"].iloc[0])
-                / bench["Close"].iloc[0]
-            )
+            stock_start = float(stock["Close"].iloc[0])
+            stock_end = float(stock["Close"].iloc[holding_days])
+            benchmark_start = float(bench["Close"].iloc[0])
+            benchmark_end = float(bench["Close"].iloc[holding_days])
+            if not all(
+                math.isfinite(price) and price > 0
+                for price in (stock_start, stock_end, benchmark_start, benchmark_end)
+            ):
+                logger.warning(
+                    "Invalid close prices for %s on %s vs %s (will retry next run)",
+                    ticker, trade_date, benchmark,
+                )
+                return None, None, None, None
+
+            raw = (stock_end - stock_start) / stock_start
+            bench_ret = (benchmark_end - benchmark_start) / benchmark_start
             alpha = raw - bench_ret
             # The date of the last price bar used is when this outcome became
             # known — the point-in-time cutoff for injecting the lesson (#1251).
@@ -508,6 +518,19 @@ class TradingAgentsGraph:
         td = str(trade_date)
         return td if td < datetime.now().strftime("%Y-%m-%d") else None
 
+    def configure_run_identity(self, identity: str | None, *, record_decision: bool = True,
+                               resolve_pending: bool = True) -> None:
+        """Partition independent analyses and assign reflection ownership."""
+        if identity is not None:
+            try:
+                identity = safe_ticker_component(identity)
+            except ValueError:
+                # Logical run IDs need not obey ticker/path restrictions.
+                identity = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+        self._run_identity = identity
+        self._record_run_decision = record_decision
+        self._resolve_run_pending = resolve_pending
+
     def _run_signature(self, asset_type: str, portfolio=None) -> str:
         """Graph-shape inputs that must invalidate a checkpoint if changed.
 
@@ -515,7 +538,7 @@ class TradingAgentsGraph:
         selection, debate/risk depth, or asset mode starts fresh instead of
         silently continuing the previous graph (#1089).
         """
-        return "|".join([
+        signature = "|".join([
             "analysts=" + ",".join(self.selected_analysts),
             f"debate={self.config['max_debate_rounds']}",
             f"risk={self.config['max_risk_discuss_rounds']}",
@@ -527,6 +550,8 @@ class TradingAgentsGraph:
             # None, an empty book and a changed book are three different runs.
             f"portfolio={portfolio.fingerprint() if portfolio is not None else 'none'}",
         ])
+        identity = getattr(self, "_run_identity", None)
+        return signature + f"|run={identity}" if identity is not None else signature
 
     def propagate(self, company_name, trade_date, asset_type: str = "stock", portfolio=None):
         """Run the trading agents graph for a company on a specific date.
@@ -612,8 +637,8 @@ class TradingAgentsGraph:
     def close(self) -> None:
         """Release resources created for this graph without closing injections.
 
-        The graph owns its two LLM instances, but those can intentionally be
-        the same object. Direct OpenCode Go Messages clients close only their
+        The graph owns its quick, deep, and optional node LLM instances; roles
+        can intentionally share the same object. Direct OpenCode Go Messages clients close only their
         private transport, preserving any caller-supplied HTTP client.
         """
         errors: list[Exception] = []
@@ -627,6 +652,7 @@ class TradingAgentsGraph:
         for llm in (
             getattr(self, "quick_thinking_llm", None),
             getattr(self, "deep_thinking_llm", None),
+            *getattr(self, "node_llms", {}).values(),
         ):
             if id(llm) in closed_llms:
                 continue
@@ -680,7 +706,8 @@ class TradingAgentsGraph:
         resolved instrument identity for every agent (#814). An entry point that
         assembled the state itself would skip the decision log.
         """
-        if self.config.get("resolve_pending_on_run", True):
+        if (self.config.get("resolve_pending_on_run", True)
+                and getattr(self, "_resolve_run_pending", True)):
             self._resolve_pending_entries(company_name)
         return self.propagator.create_initial_state(
             company_name,
@@ -761,7 +788,8 @@ class TradingAgentsGraph:
         # Log state to disk.
         self._log_state(trade_date, final_state)
 
-        self.record_decision(company_name, trade_date, final_state)
+        if getattr(self, "_record_run_decision", True):
+            self.record_decision(company_name, trade_date, final_state)
 
         # Clear checkpoint on successful completion to avoid stale state.
         self.clear_checkpoint_on_success(company_name, trade_date, asset_type, portfolio)
@@ -814,7 +842,9 @@ class TradingAgentsGraph:
         directory = Path(self.config["results_dir"]) / safe_ticker / "TradingAgentsStrategy_logs"
         directory.mkdir(parents=True, exist_ok=True)
 
-        log_path = directory / f"full_states_log_{trade_date}.json"
+        identity = getattr(self, "_run_identity", None)
+        suffix = f"_{identity}" if identity is not None else ""
+        log_path = directory / f"full_states_log_{trade_date}{suffix}.json"
         with open(log_path, "w", encoding="utf-8") as f:
             # Reports can be in any language and this file is read by a person.
             json.dump(self.log_states_dict[str(trade_date)], f, indent=4, ensure_ascii=False)

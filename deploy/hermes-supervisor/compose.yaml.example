@@ -1,0 +1,47 @@
+services:
+  hermes-supervisor:
+    image: "${HERMES_SUPERVISOR_IMAGE:?set an audited Hermes image by immutable digest}"
+    profiles: [pilot]
+    entrypoint: [hermes]
+    command:
+      - chat
+      - --oneshot
+      - -q
+      - "Report the current TAI status from the read-only MCP tool. Label missing or stale facts as unknown."
+      - --provider
+      - "${HERMES_PROVIDER:?choose the provider after the pilot gate}"
+      - --model
+      - "${HERMES_MODEL:?choose the model after the pilot gate}"
+      - --toolsets
+      - mcp-tai
+      - --max-turns
+      - "2"
+      - --usage-file
+      - /run/supervisor/usage.json
+    network_mode: none
+    read_only: true
+    user: "${HERMES_UID:?set the unprivileged host uid}:${HERMES_GID:?set the unprivileged host gid}"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: "no"
+    environment:
+      HOME: /var/lib/hermes
+      HERMES_HOME: /var/lib/hermes
+    volumes:
+      - type: bind
+        source: "${TAI_SUPERVISOR_SNAPSHOT:?prepare an approved sanitized snapshot}"
+        target: /run/tai/snapshot.json
+        read_only: true
+      - type: bind
+        source: "${HERMES_SUPERVISOR_HOME:?prepare a private isolated Hermes profile directory}"
+        target: /var/lib/hermes
+      - type: bind
+        source: "${HERMES_SUPERVISOR_CONFIG:?prepare a reviewed isolated Hermes config}"
+        target: /var/lib/hermes/config.yaml
+        read_only: true
+      - type: bind
+        source: "${HERMES_SUPERVISOR_RUN_DIR:?prepare an empty private run directory}"
+        target: /run/supervisor

@@ -517,6 +517,36 @@ def test_messages_invokes_go_without_constructing_an_anthropic_client(monkeypatc
 
 
 @pytest.mark.unit
+def test_messages_preserves_input_usage_when_output_usage_is_missing(monkeypatch):
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "fake-go-key")
+
+    def fake_go_gateway(request):
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": "msg_partial_usage",
+                "type": "message",
+                "role": "assistant",
+                "model": "qwen3.8-flash",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "DIRECT_GO_OK"}],
+                "usage": {"input_tokens": 17},
+            },
+        )
+
+    llm = OpenCodeGoClient(
+        "qwen3.8-flash",
+        session_id="partial-usage-run",
+        http_client=httpx2.Client(transport=httpx2.MockTransport(fake_go_gateway)),
+    ).get_llm()
+
+    response = llm.invoke("simulated provider request")
+    assert response.usage_metadata is None
+    assert response.response_metadata["opencode_go_usage"] == {"input_tokens": 17}
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("model", ["qwen3.8-flash", "minimax-m2.7"])
 def test_messages_send_a_protocol_default_max_tokens_when_unset(monkeypatch, model):
     """Messages models send a bounded Go default without a global config change."""
