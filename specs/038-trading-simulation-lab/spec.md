@@ -2,7 +2,7 @@
 
 **Feature Branch**: `038-trading-simulation-lab`
 **Created**: 2026-12-07
-**Status**: Draft
+**Status**: Implemented
 **Input**: User request to create a test and simulation environment for experimenting with Trade Republic trading agents.
 
 ## User Scenarios & Testing
@@ -33,7 +33,7 @@ As the account owner, I want to replay an agent's decisions over local historica
 
 1. **Given** timestamped candles and a strategy or agent-signal configuration, **When** a replay reaches a decision time, **Then** the decision sees only candles available up to that time.
 2. **Given** a simulated buy or sell intent, **When** the fill model processes it, **Then** the resulting fill records price, quantity, fee, spread/slippage assumptions, and simulation timestamp.
-3. **Given** the same scenario, configuration, and random seed, **When** replayed again, **Then** the ledger and aggregate metrics match exactly.
+3. **Given** the same scenario, candle files, signals, and fill assumptions, **When** replayed again, **Then** the ledger and aggregate metrics match exactly.
 4. **Given** different fill assumptions or strategy parameters, **When** the user compares runs, **Then** each run records its full configuration and remains separately addressable.
 
 ### User Story 3 - Exercise failures and inspect results (Priority: P2)
@@ -42,7 +42,7 @@ As the account owner, I want deterministic fault scenarios and a report so I can
 
 **Why this priority**: Failure handling can change a trading result as much as the market thesis.
 
-**Independent Test**: Run built-in fake scenarios for stale candles, order rejection, partial fills, and lost responses; verify the report identifies the injected condition and that no live request is attempted.
+**Independent Test**: Run local scenarios for stale candles, order rejection, partial fills, and ambiguous results; verify the report identifies the injected condition and that no live request is attempted.
 
 **Acceptance Scenarios**:
 
@@ -67,20 +67,20 @@ As the account owner, I want deterministic fault scenarios and a report so I can
 
 - **FR-001**: The project MUST provide an explicit simulation mode using an isolated simulated account and local/synthetic data by default.
 - **FR-002**: Simulation MUST NOT read Trade Republic credentials, use the authenticated browser session, instantiate `TradeRepublicBroker`, contact a live broker, or mutate the live execution database.
-- **FR-003**: The user MUST be able to define or select initial cash, positions, instruments/watchlists, timestamped OHLCV data, deterministic strategy/signal inputs, and fill assumptions.
+- **FR-003**: The user MUST be able to define or select initial cash, positions, instruments/watchlists, instrument and portfolio currency, timestamped OHLCV data, deterministic strategy/signal inputs, and fill assumptions. Mixed currencies MUST be rejected until FX conversion is implemented.
 - **FR-004**: The replay MUST prevent look-ahead: a decision at timestamp T cannot consume market observations later than T, and simulated fills cannot occur before the decision.
 - **FR-005**: The fake fill model MUST expose its assumptions for market/limit fills, fees, spread/slippage, and any partial-fill or rejection behavior.
-- **FR-006**: Replaying the same versioned scenario, agent configuration, seed, and fill model MUST be deterministic.
+- **FR-006**: Replaying the same versioned scenario, candle/signal bytes, strategy, and fill model MUST be deterministic.
 - **FR-007**: Every run MUST write a separate local ledger and report containing input provenance, assumptions, orders, fills, cash/positions/equity history, and summary metrics.
 - **FR-008**: Simulation outputs MUST be labeled simulated and MUST NOT be presented as Trade Republic fills, verified live prices, or expected future returns.
 - **FR-009**: The simulator MUST refuse unsafe or unsupported scenarios before creating an order if they request live broker access or external data access.
 - **FR-010**: Fault injection MUST be able to exercise stale/malformed data, rejection, partial fill, and unknown simulated result behavior without any live network dependency.
 - **FR-011**: Testing MUST use local fixtures or synthetic inputs and MUST NOT use a real Trade Republic account, live orders, or live cancellations.
-- **FR-012**: The CLI MAY download historical candles only through an explicit data-fetch command. A fetched dataset MUST be saved locally with provider, query parameters, adjustment mode, fetch time, and content hash; simulation runs MUST read only that saved file and MUST NOT fetch or refresh data.
+- **FR-012**: The CLI MAY download historical candles only through an explicit data-fetch command. A fetched dataset MUST be saved locally with provider, query parameters, declared currency, adjustment mode, fetch time, and content hash; simulation runs MUST read only that saved file and MUST NOT fetch or refresh data.
 
 ### Key Entities
 
-- **Simulation Scenario**: Versioned configuration for initial account state, instrument universe, local price data, strategy, seed, fill model, and injected faults.
+- **Simulation Scenario**: Versioned configuration for initial account state, instrument universe and currency, local price data, strategy or recorded agent signals, fill model, and injected faults.
 - **Replay Event**: Timestamped observation, decision, proposed order, fill, rejection, or account update in a run.
 - **Simulated Account**: Fake cash, positions, open orders, and equity state isolated from real execution storage.
 - **Simulation Run**: Unique output directory, input/config fingerprint, event ledger, account history, and metrics.
@@ -91,7 +91,7 @@ As the account owner, I want deterministic fault scenarios and a report so I can
 ### Measurable Outcomes
 
 - **SC-001**: A no-network fixture scenario initializes and completes without Trade Republic credentials or live broker construction.
-- **SC-002**: Repeating a fixed scenario with the same seed produces byte-identical normalized event ledgers and account-value series.
+- **SC-002**: Repeating a fixed scenario with identical local inputs produces byte-identical normalized event ledgers and account-value series.
 - **SC-003**: A future-candle fixture is rejected or excluded before the decision that precedes it.
 - **SC-004**: Built-in fault scenarios cover stale data, rejection, partial fill, and unknown simulated result, and all results remain in the simulation output directory.
 - **SC-005**: Every report labels its fill/data assumptions and simulated status; no report claims profitability or live-equivalent fills.

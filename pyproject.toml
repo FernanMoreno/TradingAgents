@@ -60,6 +60,7 @@ supervisor = [
 
 [project.scripts]
 tradingagents = "cli.main:app"
+tradingagents-sim = "cli.simulation_commands:sim_app"
 tradingagents-traderepublic-mcp = "tradingagents.traderepublic_mcp_server:main"
 
 [tool.setuptools.packages.find]

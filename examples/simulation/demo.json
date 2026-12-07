@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "name": "demo-sma-portfolio",
+  "currency": "EUR",
+  "initial_cash": 10000,
+  "initial_positions": {},
+  "initial_prices": {},
+  "instruments": {
+    "DEMO": {
+      "candles": "demo.csv",
+      "currency": "EUR",
+      "favorite": true
+    }
+  },
+  "strategy": {
+    "type": "sma_crossover",
+    "fast_window": 2,
+    "slow_window": 3,
+    "quantity": 10,
+    "order_type": "market",
+    "limit_offset_bps": 0
+  },
+  "fill_model": {
+    "version": 1,
+    "commission_fixed": 1.0,
+    "commission_bps": 5,
+    "spread_bps": 4,
+    "slippage_bps": 5,
+    "max_participation_pct": 0.1,
+    "max_wait_bars": 3
+  },
+  "faults": {
+    "reject_order_numbers": [],
+    "unknown_result_order_numbers": [],
+    "stale_candle_timestamps": []
+  }
+}

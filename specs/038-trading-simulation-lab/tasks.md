@@ -5,26 +5,26 @@
 ## Phase 1: Simulation contract and isolation (User Story 1 - P1)
 
 - [x] T001 Verify the existing backtest, fake broker, CLI, execution store, and market-data seams against source; select the separate simulation package boundary.
-- [ ] T002 Define and validate a versioned local JSON scenario schema for starting account, instruments/favorites, candle/signal files, strategy, fill model, and injected faults.
-- [ ] T003 Add the isolated simulated portfolio, order state, and unique per-run output without touching live execution storage.
-- [ ] T004 Keep the simulation import/runtime path independent of live broker, credentials, network and execution-store modules; make data fetching a separate opt-in command.
+- [x] T002 Define and validate a versioned local JSON scenario schema for starting account, instruments/favorites, candle/signal files, strategy, fill model, and injected faults.
+- [x] T003 Add the isolated simulated portfolio, order state, and unique per-run output without touching live execution storage.
+- [x] T004 Keep the simulation import/runtime path independent of live broker, credentials, network and execution-store modules; make data fetching a separate opt-in command.
 
 ## Phase 2: Candle replay and simulated execution (User Story 2 - P1)
 
-- [ ] T005 Implement point-in-time candle replay and deterministic SMA or recorded-signal decisions with no look-ahead.
-- [ ] T006 Implement versioned market/limit fills, commissions, spread/slippage, volume-limited partial fills, expiry, and fault outcomes.
-- [ ] T007 Add the explicit `tradingagents sim` CLI for validation, run, report, and `sim fetch` for historical input.
-- [ ] T008 Write per-run event ledger, fills, account history, provenance, and portfolio metrics.
+- [x] T005 Implement point-in-time candle replay and deterministic SMA or recorded-signal decisions with no look-ahead.
+- [x] T006 Implement versioned market/limit fills, commissions, spread/slippage, volume-limited partial fills, expiry, and fault outcomes.
+- [x] T007 Add the explicit `tradingagents sim` CLI for validation, run, report, and `sim fetch` for historical input.
+- [x] T008 Write per-run event ledger, fills, account history, provenance, and portfolio metrics.
 
 ## Phase 3: Failure scenarios and usability (User Story 3 - P2)
 
-- [ ] T009 Add local deterministic scenarios for malformed/stale data, rejection, partial fill, no-fill limits, and ambiguous simulated outcomes.
-- [ ] T010 Document scenario format, data fetch/cache, commands, portfolio metrics, and limitations in a simulation quickstart.
+- [x] T009 Add local deterministic scenarios for malformed/stale data, rejection, partial fill, no-fill limits, and ambiguous simulated outcomes.
+- [x] T010 Document scenario format, data fetch/cache, commands, portfolio metrics, and limitations in a simulation quickstart.
 
 ## Phase 4: Verification and completion
 
-- [ ] T011 Run focused fake-provider tests for isolation, determinism, look-ahead, portfolio accounting, fills, fault injection, fetching, and CLI behavior.
-- [ ] T012 Run applicable architecture and composition checks, review the final diff, and record the Graphify refresh decision.
+- [x] T011 Run focused fake-provider tests for isolation, determinism, look-ahead, portfolio accounting, fills, fault injection, fetching, and CLI behavior.
+- [x] T012 Run applicable architecture and composition checks, review the final diff, and record the Graphify refresh decision.
 
 ## Dependencies
 

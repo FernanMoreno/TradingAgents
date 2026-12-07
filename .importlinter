@@ -2,6 +2,7 @@
 root_packages =
     tradingagents
     cli
+include_external_packages = True
 
 # The graph decides; execution validates and routes. Dependency runs one way.
 [importlinter:contract:graph-does-not-know-execution]
@@ -26,3 +27,18 @@ forbidden_modules =
     tradingagents.execution
     tradingagents.graph
     tradingagents.agents
+
+# The portfolio replay is an offline core; network downloads live in the CLI adapter.
+[importlinter:contract:simulation-is-offline]
+name = Simulation core does not import network, broker, or production execution
+type = forbidden
+source_modules =
+    tradingagents.simulation
+forbidden_modules =
+    tradingagents.execution
+    tradingagents.dataflows
+    tradingagents.traderepublic_mcp_server
+    tradingagents.supervisor
+    yfinance
+    requests
+    httpx

@@ -273,6 +273,10 @@ MCP clients can launch `tradingagents-traderepublic-mcp`; its order request tool
 only queues an intent. Approve that intent with `tradingagents exec queue
 approve <intent_id>` before the execution daemon can send it.
 
+## Portfolio Simulation
+
+`tradingagents sim` replays local historical or synthetic candles with an isolated account, configurable costs, and portfolio reports. Try `tradingagents sim validate examples/simulation/demo.json` and `tradingagents sim run examples/simulation/demo.json`. Historical data is downloaded only with the explicit `tradingagents sim fetch` command; replay never contacts a data provider or broker. See [docs/simulation.md](docs/simulation.md).
+
 ## TradingAgents Package
 
 ### Implementation Details
