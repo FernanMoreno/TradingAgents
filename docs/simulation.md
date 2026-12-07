@@ -60,6 +60,12 @@ timestamp,action,quantity
 
 Signals are matched only to timestamps present in that instrument's candles. The simulator does not call an LLM; this makes decision exports repeatable and lets the same orders be evaluated under different fee, spread, slippage, and liquidity assumptions.
 
+## Claude simulation agent
+
+The project subagent `trading_simulation_operator` is defined in `.claude/agents/`. It uses Claude Sonnet with medium effort to validate local scenarios, run the simulator, compare separate runs, and explain their reports. Its tool list excludes MCP tools; its instructions prohibit network fetches and all live Trade Republic access. Ask Claude Code: “Usa `trading_simulation_operator` para ejecutar y explicar `examples/simulation/demo.json`.”
+
+The agent does not call an LLM once per historical candle. It uses the simulator's deterministic SMA strategy or documented local signal files, and it must not construct signals by looking at the complete historical period first.
+
 ## Reading the results
 
 - `events.jsonl`: ordered decisions, submitted orders, fills, rejections, unknown results, cancellations, and stale-bar skips.
