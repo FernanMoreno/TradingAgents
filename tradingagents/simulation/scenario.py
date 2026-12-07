@@ -37,6 +37,12 @@ class Instrument:
     favorite: bool
     signals_path: Path | None
     signals: dict[str, tuple[str, int | None]]
+    isin: str | None = None
+    exchange_id: str | None = None
+    ticker: str | None = None
+    name: str | None = None
+    asset_type: str | None = None
+    data_symbol: str | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +64,9 @@ class Scenario:
 _SYMBOL = re.compile(r"^[A-Z0-9.^=-]{1,32}$")
 _DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _REQUIRED_CANDLES = {"timestamp", "open", "high", "low", "close", "volume"}
+_TR_IDENTITY_REQUIRED = {"isin", "exchange_id", "ticker", "name", "asset_type"}
+_TR_IDENTITY_ALLOWED = _TR_IDENTITY_REQUIRED | {"data_symbol"}
+_ASSET_TYPES = {"stock", "fund", "derivative", "crypto", "bond"}
 
 
 def _object(value: Any, where: str) -> dict[str, Any]:
@@ -300,6 +309,8 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
     fill_model["commission_fixed"] = _decimal(fill_model["commission_fixed"], "fill_model.commission_fixed", minimum=Decimal("0"))
     for key in ("commission_bps", "spread_bps", "slippage_bps"):
         fill_model[key] = _decimal(fill_model[key], f"fill_model.{key}", minimum=Decimal("0"))
+    if fill_model["slippage_bps"] >= Decimal("10000"):
+        raise SimulationError("fill_model.slippage_bps must be below 10000")
     participation = _decimal(fill_model["max_participation_pct"], "fill_model.max_participation_pct", minimum=Decimal("0.00000001"))
     if participation > 1:
         raise SimulationError("fill_model.max_participation_pct must be <= 1")
@@ -351,8 +362,34 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
         if symbol in instruments:
             raise SimulationError(f"duplicate instrument symbol after normalization: {symbol}")
         item = _object(raw_instrument, f"instruments.{symbol}")
-        _keys(item, allowed={"candles", "currency", "favorite", "signals"},
+        _keys(item, allowed={"candles", "currency", "favorite", "signals", *_TR_IDENTITY_ALLOWED},
               required={"candles", "currency"}, where=f"instruments.{symbol}")
+        identity_fields = _TR_IDENTITY_ALLOWED & item.keys()
+        identity: dict[str, str | None] = dict.fromkeys(_TR_IDENTITY_ALLOWED)
+        if identity_fields:
+            missing_identity = _TR_IDENTITY_REQUIRED - identity_fields
+            if missing_identity:
+                raise SimulationError(
+                    f"instruments.{symbol} has partial Trade Republic identity metadata; "
+                    f"missing {', '.join(sorted(missing_identity))}"
+                )
+            for field in _TR_IDENTITY_ALLOWED:
+                if field not in item:
+                    continue
+                value = item[field]
+                if not isinstance(value, str) or not value.strip():
+                    raise SimulationError(f"instruments.{symbol}.{field} must be a non-empty string")
+                identity[field] = value.strip()
+            identity["isin"] = identity["isin"].upper()
+            identity["exchange_id"] = identity["exchange_id"].upper()
+            identity["ticker"] = identity["ticker"].upper()
+            identity["asset_type"] = identity["asset_type"].lower()
+            if identity["asset_type"] not in _ASSET_TYPES:
+                raise SimulationError(
+                    f"instruments.{symbol}.asset_type must be one of {', '.join(sorted(_ASSET_TYPES))}"
+                )
+            if identity["data_symbol"] is not None:
+                identity["data_symbol"] = identity["data_symbol"].upper()
         instrument_currency = item["currency"]
         if not isinstance(instrument_currency, str) or not re.fullmatch(r"[A-Z]{3}", instrument_currency):
             raise SimulationError(f"instruments.{symbol}.currency must be a three-letter uppercase code")
@@ -379,6 +416,9 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
             symbol=symbol, currency=instrument_currency, candles_path=candles_path,
             candles=candles, favorite=favorite,
             signals_path=signals_path, signals=signals,
+            isin=identity["isin"], exchange_id=identity["exchange_id"],
+            ticker=identity["ticker"], name=identity["name"],
+            asset_type=identity["asset_type"], data_symbol=identity["data_symbol"],
         )
         candle_bytes = candles_path.read_bytes()
         candle_hash = hashlib.sha256(candle_bytes).hexdigest()

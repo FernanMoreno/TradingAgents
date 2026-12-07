@@ -42,3 +42,22 @@ forbidden_modules =
     yfinance
     requests
     httpx
+
+# The TR-shaped simulation MCP can reuse domain schemas, but never live services.
+[importlinter:contract:traderepublic-simulation-mcp-isolated]
+name = Simulated Trade Republic MCP never imports live broker or execution paths
+type = forbidden
+source_modules =
+    tradingagents.simulated_traderepublic_service
+    tradingagents.traderepublic_sim_mcp_server
+forbidden_modules =
+    tradingagents.execution.broker.traderepublic.service
+    tradingagents.execution.broker.traderepublic.broker
+    tradingagents.execution.broker.traderepublic.client
+    tradingagents.execution.broker.traderepublic.provider
+    tradingagents.execution.runner
+    tradingagents.execution.store
+    httpx
+    requests
+    websockets
+    yfinance
