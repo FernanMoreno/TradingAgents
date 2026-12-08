@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -18,7 +18,9 @@ from zoneinfo import ZoneInfo
 from tradingagents.dataflows.traderepublic_market_data import (
     calculate_indicators,
     candles_to_frame,
+    provider_candle_range,
     require_fresh_candles,
+    select_candle_history,
 )
 from tradingagents.execution.approval import ApprovalPolicy
 from tradingagents.execution.audit import AuditLog
@@ -30,6 +32,10 @@ from tradingagents.execution.config import ExecutionConfig, load_execution_confi
 from tradingagents.execution.gate import evaluate
 from tradingagents.execution.models import OrderIntent, OrderSide
 from tradingagents.execution.store import ExecutionStore
+from tradingagents.research.traderepublic import (
+    company_context as build_company_context,
+    research_news as build_research_news,
+)
 
 
 def execution_home() -> Path:
@@ -93,10 +99,13 @@ class TradeRepublicService:
 
     def candles(self, isin: str, *, range_: str = "1y",
                 exchange_id: str | None = None) -> dict:
+        provider_range = provider_candle_range(range_)
+
         async def action(provider):
             instrument = await provider.instrument(isin, exchange_id)
-            rows = await provider.candles(isin, range_, exchange_id)
+            rows = await provider.candles(isin, provider_range, exchange_id)
             rows = require_fresh_candles(rows, max_age=self.max_candle_age_seconds)
+            rows = select_candle_history(rows, range_)
             frame = candles_to_frame(instrument, rows)
             return instrument, rows, frame
 
@@ -104,6 +113,8 @@ class TradeRepublicService:
         return {
             "instrument": instrument.model_dump(mode="json"),
             "source": "trade_republic",
+            "requested_range": range_,
+            "first_timestamp": rows[0].timestamp.isoformat(),
             "as_of": rows[-1].timestamp.isoformat(),
             "candles": [row.model_dump(mode="json") for row in rows],
             "count": len(rows),
@@ -111,14 +122,58 @@ class TradeRepublicService:
 
     def analyze(self, isin: str, indicators: list[str], *, range_: str = "1y",
                 exchange_id: str | None = None) -> dict:
+        provider_range = provider_candle_range(range_)
+
         async def action(provider):
             instrument = await provider.instrument(isin, exchange_id)
-            rows = await provider.candles(isin, range_, exchange_id)
+            rows = await provider.candles(isin, provider_range, exchange_id)
             rows = require_fresh_candles(rows, max_age=self.max_candle_age_seconds)
+            rows = select_candle_history(rows, range_)
             return instrument, rows
 
         instrument, rows = self._provider_call(action)
-        return calculate_indicators(candles_to_frame(instrument, rows), indicators)
+        result = calculate_indicators(candles_to_frame(instrument, rows), indicators)
+        result.update({
+            "requested_range": range_,
+            "first_timestamp": rows[0].timestamp.isoformat(),
+            "candle_count": len(rows),
+        })
+        return result
+
+    def research_news(
+        self,
+        *,
+        query: str,
+        start_date: str,
+        end_date: str,
+        limit: int = 10,
+        isin: str | None = None,
+        exchange_id: str | None = None,
+    ) -> dict:
+        identity = self.instrument(isin, exchange_id) if isin else None
+        return build_research_news(
+            query=query,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+            identity=identity,
+        )
+
+    def company_context(
+        self,
+        isin: str,
+        exchange_id: str | None = None,
+        *,
+        as_of: str | None = None,
+        lookback_days: int = 365,
+    ) -> dict:
+        identity = self.instrument(isin, exchange_id)
+        date = as_of or datetime.now(timezone.utc).date().isoformat()
+        return build_company_context(
+            identity=identity,
+            as_of=date,
+            lookback_days=lookback_days,
+        )
 
     def orders(self, *, include_terminated: bool = False) -> list[dict]:
         async def action(provider):

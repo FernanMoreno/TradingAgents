@@ -96,3 +96,119 @@ def test_provider_rejects_incomplete_cash_and_malformed_quotes():
             raise AssertionError("crossed quote was accepted")
 
     asyncio.run(scenario())
+
+
+def test_provider_normalizes_current_cash_and_category_position_payloads():
+    class CurrentSchemaClient(FixtureTRClient):
+        async def cash(self):
+            return [
+                {"accountNumber": "cash-account", "currencyId": "EUR", "amount": "1000"},
+                {"accountNumber": "cash-account", "currencyId": "USD", "amount": "50"},
+            ]
+
+        async def available_cash(self):
+            return [
+                {"accountNumber": "cash-account", "currencyId": "EUR", "amount": "700"},
+                {"accountNumber": "cash-account", "currencyId": "USD", "amount": "25"},
+            ]
+
+        async def portfolio(self):
+            return {"categories": [
+                {"type": "stocksAndETFs", "positions": [{
+                    "isin": "US0378331005",
+                    "netSize": "2",
+                    "averageBuyIn": "180",
+                }]},
+                {"type": "bonds", "positions": []},
+            ]}
+
+    async def scenario():
+        return await TradeRepublicProvider(CurrentSchemaClient()).account_snapshot()
+
+    snapshot = asyncio.run(scenario())
+
+    assert snapshot.total_cash.amount == 1000
+    assert snapshot.total_cash.currency == "EUR"
+    assert snapshot.available_cash.amount == 700
+    assert snapshot.available_cash.currency == "EUR"
+    assert len(snapshot.positions) == 1
+    assert snapshot.positions[0].quantity == 2
+    assert snapshot.positions[0].average_price.amount == 180
+    assert snapshot.positions[0].average_price.currency == "USD"
+    assert snapshot.positions[0].current_value is None
+    assert snapshot.equity is None
+
+
+def test_provider_rejects_ambiguous_current_cash_rows():
+    class AmbiguousCashClient(FixtureTRClient):
+        async def cash(self):
+            return [
+                {"accountNumber": "cash-account-a", "currencyId": "EUR", "amount": "1000"},
+                {"accountNumber": "cash-account-b", "currencyId": "EUR", "amount": "500"},
+            ]
+
+        async def available_cash(self):
+            return [
+                {"accountNumber": "cash-account-a", "currencyId": "EUR", "amount": "700"},
+                {"accountNumber": "cash-account-b", "currencyId": "EUR", "amount": "300"},
+            ]
+
+    async def scenario():
+        await TradeRepublicProvider(AmbiguousCashClient()).account_snapshot()
+
+    try:
+        asyncio.run(scenario())
+    except ValueError as exc:
+        assert "ambiguous" in str(exc).lower()
+    else:
+        raise AssertionError("ambiguous account cash was accepted")
+
+
+def test_provider_rejects_cash_rows_for_different_accounts():
+    class MismatchedCashClient(FixtureTRClient):
+        async def cash(self):
+            return [{"accountNumber": "cash-account-a", "currencyId": "EUR", "amount": "1000"}]
+
+        async def available_cash(self):
+            return [{"accountNumber": "cash-account-b", "currencyId": "EUR", "amount": "700"}]
+
+    async def scenario():
+        await TradeRepublicProvider(MismatchedCashClient()).account_snapshot()
+
+    try:
+        asyncio.run(scenario())
+    except ValueError as exc:
+        assert "account" in str(exc).lower()
+    else:
+        raise AssertionError("cash rows from different accounts were paired")
+
+
+def test_provider_normalizes_flattened_watchlist_instrument_fields():
+    class FlattenedWatchlistClient(FixtureTRClient):
+        async def watchlist_items(self, watchlist_id):
+            assert watchlist_id == "watch-1"
+            return {"items": [
+                {
+                    "isin": "US0378331005",
+                    "core.tickerSymbol": "AAPL",
+                    "core.shortName": "Apple",
+                    "core.currency": "USD",
+                },
+                {"isin": "US5949181045", "core.shortName": "Microsoft"},
+            ]}
+
+        async def instrument(self, isin):
+            if isin == "US5949181045":
+                return {"isin": isin, "homeSymbol": "MSFT", "shortName": "Microsoft", "currency": "USD"}
+            return await super().instrument(isin)
+
+    async def scenario():
+        return await TradeRepublicProvider(FlattenedWatchlistClient()).watchlists()
+
+    watchlists = asyncio.run(scenario())
+
+    assert watchlists[0].items[0].ticker == "AAPL"
+    assert watchlists[0].items[0].name == "Apple"
+    assert watchlists[0].items[0].currency == "USD"
+    assert watchlists[0].items[1].ticker == "MSFT"
+    assert watchlists[0].items[1].name == "Microsoft"

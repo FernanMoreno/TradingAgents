@@ -365,6 +365,31 @@ def test_explicit_yahoo_fetch_saves_adjusted_csv_and_provenance(tmp_path):
     assert source["price_basis"] == "Yahoo Finance adjusted OHLC (yfinance auto_adjust=true)"
 
 
+def test_explicit_yahoo_fetch_skips_and_records_invalid_ohlc_rows(tmp_path):
+    frame = pd.DataFrame(
+        {
+            "Open": [10.0, 11.0, 12.0],
+            "High": [10.5, 11.5, 12.5],
+            "Low": [9.5, 10.5, 11.5],
+            "Close": [10.2, 12.0, 12.2],
+            "Volume": [100, 120, 130],
+        },
+        index=pd.to_datetime(["2025-01-02", "2025-01-03", "2025-01-04"]),
+    )
+
+    paths = fetch_history(
+        ["DEMO"], start="2025-01-01", end="2025-01-05", interval="1d", currency="EUR",
+        output_dir=tmp_path / "history", downloader=lambda **kwargs: frame,
+    )
+
+    csv_path = paths["DEMO"]
+    metadata = json.loads(csv_path.with_suffix(".metadata.json").read_text())
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 2
+    assert metadata["rejected_invalid_ohlc_rows"] == ["2025-01-03T00:00:00Z"]
+
+
 def test_simulation_cli_validates_the_bundled_scenario(tmp_path):
     from typer.testing import CliRunner
 

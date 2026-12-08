@@ -103,9 +103,20 @@ def _instrument(raw: Any, *, fallback_isin: str | None = None,
     if not isin:
         raise ValueError("Trade Republic instrument ISIN is missing")
     exchange = _first(data, "exchangeId", "exchange", "exchange_id", default=fallback_exchange or "LSX")
-    ticker = _first(data, "tickerSymbol", "ticker", "symbol", default=_first(core, "tickerSymbol", "ticker"))
-    name = _first(data, "shortName", "name", default=_first(core, "shortName", "name"))
-    currency = _first(data, "currency", "currencyId", default=_first(core, "currency", "currencyId"))
+    ticker = _first(
+        data, "tickerSymbol", "ticker", "symbol", "homeSymbol", "intlSymbol",
+        "core.tickerSymbol", "core.ticker",
+        default=_first(core, "tickerSymbol", "ticker"),
+    )
+    name = _first(
+        data, "shortName", "name", "officialName", "core.shortName", "core.name",
+        "core.officialName",
+        default=_first(core, "shortName", "name"),
+    )
+    currency = _first(
+        data, "currency", "currencyId", "core.currency", "core.currencyId",
+        default=_first(core, "currency", "currencyId"),
+    )
     if not ticker:
         raise ValueError("Trade Republic instrument ticker is missing")
     return InstrumentIdentity(
@@ -124,6 +135,58 @@ def _items(payload: Any, *keys: str) -> list:
         if isinstance(data.get(key), list):
             return data[key]
     raise ValueError("Trade Republic list response has no item array")
+
+
+def _cash_row(payload: Any, label: str, *, currency_hint: str | None = None) -> dict:
+    """Select one account cash row without combining currencies or accounts."""
+    if isinstance(payload, dict):
+        rows = _items(payload, "items", "cash", "balances", "accounts")
+    else:
+        rows = _sequence(payload, label)
+    if not rows:
+        raise ValueError(f"Trade Republic {label} response is empty")
+    records = [_mapping(row, label) for row in rows]
+
+    target_currency = currency_hint.upper() if currency_hint else None
+    if target_currency is None:
+        eur_rows = [
+            row for row in records
+            if str(_first(row, "currency", "currencyId", "currencyCode", default="")).upper() == "EUR"
+        ]
+        if eur_rows:
+            matches = eur_rows
+        elif len(records) == 1:
+            matches = records
+        else:
+            raise ValueError(f"Trade Republic {label} response is ambiguous")
+    else:
+        matches = [
+            row for row in records
+            if str(_first(row, "currency", "currencyId", "currencyCode", default="")).upper()
+            == target_currency
+        ]
+    if len(matches) != 1:
+        raise ValueError(f"Trade Republic {label} response is missing or ambiguous")
+    return matches[0]
+
+
+def _cash_account_number(value: dict) -> str | None:
+    account_number = _first(value, "accountNumber", "cashAccountNumber", "accountId")
+    return str(account_number) if account_number is not None else None
+
+
+def _portfolio_positions(payload: Any) -> list:
+    """Flatten the current category-grouped compact portfolio response."""
+    data = _mapping(payload, "portfolio")
+    if "categories" not in data:
+        return _items(data, "items", "positions", "portfolio")
+    categories = _sequence(data.get("categories"), "portfolio categories")
+    positions = []
+    for raw_category in categories:
+        category = _mapping(raw_category, "portfolio category")
+        rows = category.get("positions", [])
+        positions.extend(_sequence(rows, "portfolio positions"))
+    return positions
 
 
 def _timestamp(value: Any, label: str) -> datetime:
@@ -256,21 +319,49 @@ class TradeRepublicProvider:
         self.max_quote_age_seconds = max_quote_age_seconds
 
     async def account_snapshot(self) -> AccountSnapshot:
-        cash_raw = _mapping(await self.client.cash(), "cash")
-        total_raw = _first(cash_raw, "total", "cash", "balance")
-        available_raw = _first(cash_raw, "available", "availableCash", "withdrawable")
-        if total_raw is None or available_raw is None:
-            # Some websocket snapshots expose currency groups instead of named totals.
-            currencies = cash_raw.get("currencies")
-            if isinstance(currencies, list) and len(currencies) == 1:
-                currency = _mapping(currencies[0], "cash currency")
-                total_raw = _first(currency, "total", "cash", "amount")
-                available_raw = _first(currency, "available", "availableCash")
-        if total_raw is None or available_raw is None:
+        cash_payload = await self.client.cash()
+        total_raw = None
+        available_raw = None
+        cash_raw = cash_payload if isinstance(cash_payload, dict) else {}
+        if isinstance(cash_payload, list):
+            total_raw = _cash_row(cash_payload, "cash")
+        else:
+            cash_raw = _mapping(cash_payload, "cash")
+            total_raw = _first(cash_raw, "total", "cash", "balance")
+            available_raw = _first(cash_raw, "available", "availableCash", "withdrawable")
+            if total_raw is None or available_raw is None:
+                # Preserve compatibility with older single-currency snapshots.
+                currencies = cash_raw.get("currencies")
+                if isinstance(currencies, list) and len(currencies) == 1:
+                    currency = _mapping(currencies[0], "cash currency")
+                    total_raw = _first(currency, "total", "cash", "amount")
+                    available_raw = _first(currency, "available", "availableCash")
+        if total_raw is None:
             raise ValueError("Trade Republic cash response is incomplete")
+
         currency_hint = None
         if isinstance(total_raw, dict):
             currency_hint = _first(total_raw, "currency", "currencyId", "currencyCode")
+        if available_raw is None:
+            if not hasattr(self.client, "available_cash"):
+                raise ValueError("Trade Republic available cash response is unavailable")
+            available_payload = await self.client.available_cash()
+            available_raw = _cash_row(
+                available_payload, "available cash",
+                currency_hint=str(currency_hint).upper() if currency_hint else None,
+            )
+        elif isinstance(available_raw, list):
+            available_raw = _cash_row(
+                available_raw, "available cash",
+                currency_hint=str(currency_hint).upper() if currency_hint else None,
+            )
+        total_account_number = _cash_account_number(total_raw) if isinstance(total_raw, dict) else None
+        available_account_number = (
+            _cash_account_number(available_raw) if isinstance(available_raw, dict) else None
+        )
+        if (total_account_number is not None and available_account_number is not None
+                and total_account_number != available_account_number):
+            raise ValueError("Trade Republic cash account rows do not match")
         total_cash = _money(total_raw, "total cash", fallback_currency=currency_hint)
         available_cash = _money(available_raw, "available cash", fallback_currency=total_cash.currency)
         if available_cash.currency != total_cash.currency:
@@ -278,14 +369,29 @@ class TradeRepublicProvider:
 
         portfolio_raw = await self.client.portfolio()
         positions: list[PositionSnapshot] = []
-        for raw in _items(portfolio_raw, "items", "positions", "portfolio"):
+        for raw in _portfolio_positions(portfolio_raw):
             item = _mapping(raw, "position")
-            instrument = _instrument(item)
-            quantity = parse_decimal(_first(item, "quantity", "size", "qty"), "position quantity")
+            identity_raw = item.get("instrument") if isinstance(item.get("instrument"), dict) else item
+            fallback_isin = _first(item, "isin", "instrumentId")
+            try:
+                instrument = _instrument(
+                    identity_raw,
+                    fallback_isin=str(fallback_isin) if fallback_isin else None,
+                    fallback_exchange=_first(item, "exchangeId", "exchange"),
+                )
+            except ValueError:
+                if not fallback_isin or not hasattr(self.client, "instrument"):
+                    raise
+                instrument = await self.instrument(str(fallback_isin))
+            quantity = parse_decimal(
+                _first(item, "quantity", "size", "qty", "netSize"), "position quantity",
+            )
             if quantity < 0:
                 raise ValueError("Trade Republic position quantity cannot be negative")
             value_raw = _first(item, "currentValue", "marketValue", "value")
-            average_raw = _first(item, "averagePrice", "averageEntryPrice", "avgPrice")
+            average_raw = _first(
+                item, "averagePrice", "averageEntryPrice", "avgPrice", "averageBuyIn",
+            )
             current_value = _money(value_raw, "position value", fallback_currency=total_cash.currency) if value_raw is not None else None
             average_price = _money(average_raw, "average price", fallback_currency=instrument.currency) if average_raw is not None else None
             positions.append(PositionSnapshot(
@@ -410,7 +516,14 @@ class TradeRepublicProvider:
             instruments = []
             for entry in items_raw:
                 entry = _mapping(entry, "watchlist item")
-                instruments.append(_instrument(entry, fallback_isin=_first(entry, "isin", "instrumentId")))
+                isin = _first(entry, "isin", "instrumentId")
+                try:
+                    instrument = _instrument(entry, fallback_isin=isin)
+                except ValueError as exc:
+                    if "ticker is missing" not in str(exc) or not isin or not hasattr(self.client, "instrument"):
+                        raise
+                    instrument = await self.instrument(str(isin))
+                instruments.append(instrument)
             result.append(WatchlistSnapshot(
                 id=list_id,
                 name=str(_first(item, "name", "title", default="")),

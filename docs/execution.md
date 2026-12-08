@@ -96,6 +96,42 @@ Its session comes from the same OS keyring or explicitly selected private
 session file as the CLI. The server exposes reads, previews, and
 manual-approval requests; it cannot approve, submit, or cancel orders directly.
 
+The read-only `tr_research_news` and `tr_company_context` tools provide bounded,
+dated news and available filing/profile context. News includes publication date,
+provider and source link; its text is untrusted evidence. Yahoo news is bounded
+to provider results and does not guarantee complete historical coverage. Company
+profiles are current snapshots and are not valid for past decision dates.
+
+`tr_candles` and `tr_analyze` accept `1d`, `5d`, `1m`, `3m`, `1y`, `5y`, or
+`max`. A `5y` request is served from the broker's `max` history and clipped
+locally to five years. Both tools report the requested range and actual first
+timestamp/count, because Trade Republic may return less history than requested.
+Check coverage before relying on long moving averages; `close_200_sma` requires
+at least 200 sessions.
+Historical blind simulation accepts only local point-in-time research records
+whose publication/observation and retrieval timestamps are no later than its
+evaluator-controlled date.
+
+When using a private file session, configure the MCP process with
+`TRADINGAGENTS_TR_SESSION_STORE=file` and
+`TRADINGAGENTS_TR_SESSION_FILE=~/.tradingagents/tr-session.json`. After CLI
+sign-in, the MCP can read that session without the phone number; the CLI still
+requires the phone to sign in, and keyring storage still uses it as the account
+key. Keep the session file owner-only (`0600`).
+
+In WSL, set the same file-store variables before CLI sign-in so the CLI and MCP
+use the same session. The phone prompt below is visible; the CLI PIN prompt
+remains hidden:
+
+```bash
+export TRADINGAGENTS_TR_SESSION_STORE=file
+export TRADINGAGENTS_TR_SESSION_FILE="$HOME/.tradingagents/tr-session.json"
+read -r -p "Trade Republic phone (international format): " TRADINGAGENTS_TR_PHONE
+export TRADINGAGENTS_TR_PHONE
+tradingagents traderepublic login
+unset TRADINGAGENTS_TR_PHONE
+```
+
 Reruns on the same date reuse the same `client_order_id`, so an order is
 never sent twice. The broker, not the agents' memory, is the source of truth
 for holdings.

@@ -8,6 +8,7 @@ from pathlib import Path
 import typer
 
 from cli.simulation_data import fetch_history
+from tradingagents.evaluation import read_agent_evaluation, run_agent_evaluation
 from tradingagents.simulation import (
     SimulationError,
     read_report,
@@ -72,6 +73,56 @@ def report(
     typer.echo(json.dumps(saved_report, sort_keys=True, indent=2, ensure_ascii=False))
 
 
+@sim_app.command("evaluate-agent")
+def evaluate_agent(
+    scenario: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),  # noqa: B008
+    output_root: Path | None = typer.Option(None, "--output-root", help="Evaluation output root."),  # noqa: B008
+    run_id: str | None = typer.Option(None, "--run-id", help="Unique output run name."),  # noqa: B008
+    model: str = typer.Option("sonnet", "--model", help="Claude model alias: sonnet, opus, or haiku."),
+    effort: str = typer.Option("medium", "--effort", help="Reasoning effort: low, medium, high, xhigh, or max."),
+    max_steps: int = typer.Option(10, "--max-steps", min=1, max=1000,
+                                  help="Maximum agent decisions/model calls."),
+    every_n_bars: int = typer.Option(5, "--every-n-bars", min=1, max=1000,
+                                     help="Advance this many candle timestamps between decisions."),
+    warmup_bars: int = typer.Option(220, "--warmup-bars", min=0, max=10000,
+                                    help="Skip initial bars so up to 200-session indicators can warm up."),
+    max_budget_usd: float = typer.Option(2.0, "--max-budget-usd", min=0.01,
+                                         help="Hard total model-call budget for this run."),
+    start_date: str | None = typer.Option(None, "--start-date", help="First evaluation date, inclusive."),
+    end_date: str | None = typer.Option(None, "--end-date", help="Last evaluation date, inclusive."),
+) -> None:
+    """Evaluate a Claude agent through the blind, local Trade Republic MCP over time."""
+    try:
+        run_dir = run_agent_evaluation(
+            scenario,
+            output_root=output_root,
+            run_id=run_id,
+            model=model,
+            effort=effort,
+            max_steps=max_steps,
+            every_n_bars=every_n_bars,
+            warmup_bars=warmup_bars,
+            max_budget_usd=max_budget_usd,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        saved_report = read_agent_evaluation(run_dir)
+    except (SimulationError, ValueError) as exc:
+        _fail(exc if isinstance(exc, SimulationError) else SimulationError(str(exc)))
+    metrics = saved_report["metrics"]
+    benchmark = saved_report["baselines"]["equal_weight_buy_and_hold"]
+    typer.echo(f"Blind agent evaluation: {run_dir}")
+    typer.echo(f"Agent equity: {metrics['initial_equity']:.2f} -> {metrics['final_equity']:.2f}")
+    typer.echo(f"Net result: {metrics['net_profit']:.2f} ({metrics['total_return_pct']:.4f}%)")
+    typer.echo(
+        f"Fees: {metrics['total_fees']:.2f}; drawdown: {metrics['max_drawdown_pct']:.4f}%; "
+        f"model cost: ${metrics['model_cost_usd']:.4f}"
+    )
+    if benchmark.get("status") == "available":
+        typer.echo(f"Equal-weight buy-and-hold: {benchmark['total_return_pct']:.4f}%")
+    typer.echo(f"Report: {run_dir / 'report.json'}")
+
+
 @sim_app.command("fetch")
 def fetch(
     symbols: list[str] = typer.Argument(..., help="Symbols, e.g. AAPL MSFT or SAP.DE."),  # noqa: B008
@@ -91,6 +142,15 @@ def fetch(
     except SimulationError as exc:
         _fail(exc)
     for symbol, path in saved.items():
+        metadata_path = path.with_suffix(".metadata.json")
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        invalid_rows = metadata.get("rejected_invalid_ohlc_rows", [])
+        if invalid_rows:
+            typer.echo(
+                f"Warning: skipped {len(invalid_rows)} invalid OHLC rows for {symbol}; "
+                f"see {metadata_path}",
+                err=True,
+            )
         typer.echo(f"{symbol}: {path}")
 
 

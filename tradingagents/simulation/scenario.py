@@ -46,6 +46,25 @@ class Instrument:
 
 
 @dataclass(frozen=True)
+class ResearchRecord:
+    """One local, timestamped research item; article text remains untrusted."""
+
+    kind: str
+    provider: str
+    instrument_isin: str | None
+    exchange_id: str | None
+    query: str | None
+    published_at: datetime | None
+    observed_at: datetime | None
+    retrieved_at: datetime | None
+    title: str | None
+    summary: str | None
+    url: str | None
+    vintage: str
+    payload: Any
+
+
+@dataclass(frozen=True)
 class Scenario:
     path: Path
     name: str
@@ -59,6 +78,7 @@ class Scenario:
     faults: dict[str, Any]
     fingerprint: str
     data_sources: tuple[dict[str, Any], ...]
+    research: tuple[ResearchRecord, ...]
 
 
 _SYMBOL = re.compile(r"^[A-Z0-9.^=-]{1,32}$")
@@ -218,6 +238,86 @@ def _read_signals(path: Path, symbol: str, candles: tuple[Candle, ...]) -> dict[
     return result
 
 
+def _read_research(raw: Any) -> tuple[ResearchRecord, ...]:
+    if raw is None:
+        return ()
+    container = _object(raw, "research")
+    _keys(container, allowed={"items"}, required={"items"}, where="research")
+    items = container["items"]
+    if not isinstance(items, list) or len(items) > 5000:
+        raise SimulationError("research.items must be a list with at most 5000 records")
+
+    allowed = {
+        "kind", "provider", "instrument_isin", "exchange_id", "query",
+        "published_at", "observed_at", "retrieved_at", "title", "summary",
+        "url", "vintage", "payload",
+    }
+    kinds = {"news", "filing", "fundamental", "macro", "coverage_gap"}
+    vintages = {"point_in_time", "current_snapshot", "unknown"}
+    result: list[ResearchRecord] = []
+
+    def parse_time(item: dict[str, Any], key: str, index: int) -> datetime | None:
+        value = item.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise SimulationError(f"research.items[{index}].{key} must be an ISO timestamp")
+        return _timestamp(value, f"research.items[{index}].{key}")[1]
+
+    for index, value in enumerate(items):
+        where = f"research.items[{index}]"
+        item = _object(value, where)
+        _keys(item, allowed=allowed, required={"kind", "provider"}, where=where)
+        kind = item["kind"]
+        provider = item["provider"]
+        if kind not in kinds or not isinstance(provider, str) or not provider.strip():
+            raise SimulationError(f"{where} needs a supported kind and non-empty provider")
+        vintage = item.get("vintage", "unknown")
+        if vintage not in vintages:
+            raise SimulationError(f"{where}.vintage is unsupported")
+        normalized: dict[str, str | None] = {}
+        for key in ("instrument_isin", "exchange_id", "query", "title", "summary", "url"):
+            field = item.get(key)
+            if field is not None and not isinstance(field, str):
+                raise SimulationError(f"{where}.{key} must be text")
+            if isinstance(field, str) and len(field) > 6000:
+                raise SimulationError(f"{where}.{key} exceeds 6000 characters")
+            normalized[key] = field
+        payload = item.get("payload")
+        if payload is not None and not isinstance(payload, (dict, list, str, int, float, bool)):
+            raise SimulationError(f"{where}.payload must be JSON data")
+        try:
+            payload_size = len(json.dumps(payload, ensure_ascii=False)) if payload is not None else 0
+        except (TypeError, ValueError, RecursionError):
+            raise SimulationError(f"{where}.payload must be bounded JSON data") from None
+        if payload_size > 6000:
+            raise SimulationError(f"{where}.payload exceeds 6000 characters")
+        published_at = parse_time(item, "published_at", index)
+        observed_at = parse_time(item, "observed_at", index)
+        retrieved_at = parse_time(item, "retrieved_at", index)
+        if kind in {"news", "filing"} and (published_at is None or not normalized["title"]):
+            raise SimulationError(f"{where} news and filings need a title and publication time")
+        if kind == "fundamental" and observed_at is None:
+            raise SimulationError(f"{where} fundamentals need observed_at")
+        result.append(ResearchRecord(
+            kind=kind,
+            provider=provider.strip(),
+            instrument_isin=normalized["instrument_isin"].upper()
+            if normalized["instrument_isin"] else None,
+            exchange_id=normalized["exchange_id"].upper() if normalized["exchange_id"] else None,
+            query=normalized["query"],
+            published_at=published_at,
+            observed_at=observed_at,
+            retrieved_at=retrieved_at,
+            title=normalized["title"],
+            summary=normalized["summary"],
+            url=normalized["url"],
+            vintage=vintage,
+            payload=payload,
+        ))
+    return tuple(result)
+
+
 def load_scenario(scenario_path: str | Path) -> Scenario:
     path = Path(scenario_path).expanduser().resolve()
     if not path.is_file():
@@ -231,7 +331,7 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
     _keys(
         config,
         allowed={"schema_version", "name", "currency", "initial_cash", "initial_positions",
-                 "initial_prices", "instruments", "strategy", "fill_model", "faults"},
+                 "initial_prices", "instruments", "strategy", "fill_model", "faults", "research"},
         required={"schema_version", "name", "currency", "initial_cash", "instruments",
                   "strategy", "fill_model"},
         where="scenario",
@@ -347,6 +447,7 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
     if len(normalized_stale) != len(set(normalized_stale)):
         raise SimulationError("faults.stale_candle_timestamps cannot contain duplicates")
     faults["stale_candle_timestamps"] = normalized_stale
+    research = _read_research(config.get("research"))
 
     root = path.parent.resolve()
     instruments_raw = _object(config["instruments"], "instruments")
@@ -474,7 +575,7 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
         path=path, name=name.strip(), currency=currency, initial_cash=initial_cash,
         initial_positions=initial_positions, initial_prices=initial_prices,
         instruments=instruments, strategy=strategy, fill_model=fill_model, faults=faults,
-        fingerprint=fingerprint, data_sources=tuple(sources),
+        fingerprint=fingerprint, data_sources=tuple(sources), research=research,
     )
 
 
@@ -487,6 +588,7 @@ def validate_scenario(scenario_path: str | Path) -> dict[str, Any]:
         "fingerprint": scenario.fingerprint,
         "currency": scenario.currency,
         "initial_cash": float(scenario.initial_cash),
+        "research_items": len(scenario.research),
         "instruments": [
             {"symbol": source["symbol"], "currency": source["currency"],
              "favorite": scenario.instruments[source["symbol"]].favorite,

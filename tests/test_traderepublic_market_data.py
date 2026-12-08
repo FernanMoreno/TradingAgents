@@ -7,7 +7,9 @@ import pytest
 from tradingagents.dataflows.traderepublic_market_data import (
     calculate_indicators,
     candles_to_frame,
+    provider_candle_range,
     require_fresh_candles,
+    select_candle_history,
 )
 from tradingagents.execution.broker.traderepublic.models import Candle, InstrumentIdentity
 
@@ -60,6 +62,30 @@ def test_existing_stockstats_indicators_run_over_trade_republic_candles():
     assert result["instrument_isin"] == "US0378331005"
     assert "rsi" in result["indicators"]
     assert "macd" in result["indicators"]
+
+
+def test_money_flow_index_uses_the_standard_zero_to_one_hundred_scale():
+    instrument = InstrumentIdentity(
+        isin="US0378331005", exchange_id="LSX", ticker="AAPL", data_symbol="AAPL"
+    )
+    frame = candles_to_frame(instrument, _candles())
+
+    result = calculate_indicators(frame, ["mfi"])
+
+    assert result["indicators"]["mfi"] == pytest.approx(100.0)
+
+
+def test_five_year_history_maps_to_broker_max_and_clips_locally():
+    bars = _candles(start=datetime(2014, 12, 1, tzinfo=timezone.utc), count=4383)
+
+    selected = select_candle_history(bars, "5y")
+
+    assert provider_candle_range("5y") == "max"
+    assert selected[0].timestamp >= bars[-1].timestamp - timedelta(days=1827)
+    assert selected[-1] == bars[-1]
+    assert len(selected) < len(bars)
+    with pytest.raises(ValueError, match="unsupported.*range"):
+        provider_candle_range("5y-old")
 
 
 def test_bad_indicator_or_empty_candles_is_rejected():

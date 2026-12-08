@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Protocol
 
@@ -30,6 +30,26 @@ SUPPORTED_INDICATORS = frozenset({
     "close_50_sma", "close_200_sma", "close_10_ema", "macd", "macds", "macdh",
     "rsi", "boll", "boll_ub", "boll_lb", "atr", "vwma", "mfi",
 })
+SUPPORTED_CANDLE_RANGES = ("1d", "5d", "1m", "3m", "1y", "5y", "max")
+
+
+def provider_candle_range(range_: str) -> str:
+    """Map the shared MCP range to a range supported by Trade Republic."""
+    if range_ not in SUPPORTED_CANDLE_RANGES:
+        raise ValueError("unsupported Trade Republic candle range")
+    return "max" if range_ == "5y" else range_
+
+
+def select_candle_history(candles: Iterable[CandleLike], range_: str) -> list[CandleLike]:
+    """Apply local range clipping when the broker only supports its max range."""
+    rows = list(candles)
+    if range_ not in SUPPORTED_CANDLE_RANGES:
+        raise ValueError("unsupported Trade Republic candle range")
+    if range_ != "5y" or not rows:
+        return rows
+    cutoff = rows[-1].timestamp - timedelta(days=1827)
+    selected = [bar for bar in rows if bar.timestamp >= cutoff]
+    return selected or [rows[-1]]
 
 
 def require_fresh_candles(
@@ -97,7 +117,13 @@ def calculate_indicators(frame: pd.DataFrame, indicators: Iterable[str]) -> dict
     for name in dict.fromkeys(requested):
         series = calculated[name]
         value = series.iloc[-1]
-        values[name] = None if pd.isna(value) else float(value)
+        if pd.isna(value):
+            values[name] = None
+        else:
+            numeric_value = float(value)
+            # stockstats returns its positive-flow share as 0..1, while MFI
+            # is conventionally exposed on a 0..100 oscillator scale.
+            values[name] = numeric_value * 100 if name == "mfi" else numeric_value
     return {
         "indicators": values,
         "source": frame.attrs.get("source", "unknown"),

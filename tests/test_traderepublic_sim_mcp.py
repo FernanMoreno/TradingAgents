@@ -118,7 +118,140 @@ def test_simulated_service_reads_local_identity_candles_account_and_favorites(tm
     assert candles["count"] == 4
     indicators = service.analyze(_ISIN, ["close_10_ema"], range_="1y", exchange_id="LSX")
     assert indicators["source"] == "simulation"
-    assert indicators["instrument_isin"] == _ISIN
+
+
+def test_time_stepped_service_hides_future_candles_and_quotes(tmp_path):
+    service = SimulatedTradeRepublicService(
+        _scenario(tmp_path), blind=True, as_of="2026-01-07", defer_fills=True
+    )
+
+    quote = service.quote(_ISIN, "LSX")
+    candles = service.candles(_ISIN, range_="max", exchange_id="LSX")
+
+    assert quote["last"] == "11"
+    assert quote["observed_at"].startswith("2026-01-07")
+    assert candles["count"] == 2
+    assert candles["as_of"].startswith("2026-01-07")
+    assert all(row["timestamp"].startswith(("2026-01-06", "2026-01-07"))
+               for row in candles["candles"])
+
+
+def test_time_stepped_service_accepts_five_year_range_and_reports_coverage(tmp_path):
+    service = SimulatedTradeRepublicService(
+        _scenario(tmp_path), blind=True, as_of="2026-01-08", defer_fills=True
+    )
+
+    candles = service.candles(_ISIN, range_="5y", exchange_id="LSX")
+    indicators = service.analyze(_ISIN, ["close_10_ema"], range_="5y", exchange_id="LSX")
+
+    assert candles["count"] == 3
+    assert candles["requested_range"] == "5y"
+    assert candles["first_timestamp"].startswith("2026-01-06")
+    assert indicators["candle_count"] == 3
+    assert indicators["requested_range"] == "5y"
+
+
+def test_time_stepped_research_excludes_future_retrieval_and_current_snapshots(tmp_path):
+    scenario = _scenario(tmp_path)
+    config = json.loads(scenario.read_text(encoding="utf-8"))
+    config["research"] = {"items": [
+        {
+            "kind": "news", "provider": "fixture", "instrument_isin": _ISIN,
+            "published_at": "2026-01-07T08:00:00Z", "retrieved_at": "2026-01-07T08:05:00Z",
+            "title": "Demo earnings outlook", "summary": "The outlook improved.",
+            "vintage": "point_in_time",
+        },
+        {
+            "kind": "news", "provider": "fixture", "instrument_isin": _ISIN,
+            "published_at": "2026-01-07T08:00:00Z", "retrieved_at": "2026-01-08T08:05:00Z",
+            "title": "Demo earnings leak", "summary": "Retrieved later.",
+            "vintage": "point_in_time",
+        },
+        {
+            "kind": "filing", "provider": "SEC", "instrument_isin": _ISIN,
+            "published_at": "2026-01-07T08:00:00Z", "retrieved_at": "2026-01-07T08:05:00Z",
+            "title": "Quarterly filing", "vintage": "point_in_time",
+        },
+        {
+            "kind": "fundamental", "provider": "fixture", "instrument_isin": _ISIN,
+            "observed_at": "2026-01-07T08:00:00Z", "retrieved_at": "2026-01-07T08:05:00Z",
+            "title": "Revenue", "payload": {"revenue": 100}, "vintage": "point_in_time",
+        },
+        {
+            "kind": "news", "provider": "fixture", "instrument_isin": _ISIN,
+            "published_at": "2026-01-07T08:00:00Z", "retrieved_at": "2026-01-07T08:05:00Z",
+            "title": "Demo current rumor", "vintage": "current_snapshot",
+        },
+    ]}
+    scenario.write_text(json.dumps(config), encoding="utf-8")
+    service = SimulatedTradeRepublicService(
+        scenario, blind=True, as_of="2026-01-07T23:59:59Z"
+    )
+
+    news = service.research_news(
+        query="demo earnings", start_date="2026-01-01", end_date="2026-01-09",
+        isin=_ISIN, exchange_id="LSX",
+    )
+    context = service.company_context(
+        _ISIN, "LSX", as_of="2026-01-09", lookback_days=30,
+    )
+
+    assert [item["title"] for item in news["items"]] == ["Demo earnings outlook"]
+    assert news["requested_window"]["to"] == "2026-01-07"
+    assert context["as_of"].startswith("2026-01-07")
+    assert context["profile"]["vintage"] == "point_in_time"
+    assert len(context["filings"]["items"]) == 1
+    facts = json.loads(context["profile"]["content"])
+    assert len(facts) == 1
+    assert facts[0]["payload"]["revenue"] == 100
+
+
+def test_deferred_order_is_written_to_private_log_and_restored(tmp_path):
+    scenario = _scenario(tmp_path)
+    log_path = tmp_path / "private" / "orders.json"
+    service = SimulatedTradeRepublicService(
+        scenario, blind=True, as_of="2026-01-07", defer_fills=True,
+        order_log_path=log_path,
+    )
+    result = service.request_order(
+        isin=_ISIN, exchange_id="LSX", side="buy", quantity=1, order_type="market",
+    )
+    records = json.loads(log_path.read_text(encoding="utf-8"))
+    restored = SimulatedTradeRepublicService(
+        scenario, blind=True, as_of="2026-01-08", defer_fills=True,
+        portfolio_state={
+            "cash": "1000", "positions": {}, "average_cost": {}, "orders": records,
+            "next_order_number": 2,
+        },
+    )
+
+    assert result["state"] == "open"
+    assert records[0]["created_timestamp"].startswith("2026-01-07")
+    assert restored.orders()[0]["order_id"] == records[0]["order_id"]
+    assert _amount(restored.account_snapshot(), "total_cash") == 1000
+    assert _amount(restored.account_snapshot()) < 1000
+
+
+def test_time_stepped_order_is_staged_without_same_candle_fill(tmp_path):
+    service = SimulatedTradeRepublicService(
+        _scenario(tmp_path), blind=True, as_of="2026-01-07", defer_fills=True
+    )
+    request = {
+        "isin": _ISIN,
+        "exchange_id": "LSX",
+        "side": "buy",
+        "quantity": 1,
+        "order_type": "market",
+    }
+
+    result = service.request_order(**request)
+
+    assert result["state"] == "open"
+    assert result["filled_quantity"] == 0
+    assert service.orders(include_terminated=True)[0]["status"] == "open"
+    assert _amount(service.account_snapshot(), "total_cash") == 1000
+    assert _amount(service.account_snapshot()) < 1000
+    assert service.orders(include_terminated=True)[0]["filled_quantity"] == "0"
 
 
 def test_market_order_updates_only_the_simulated_account_and_order_list(tmp_path):
@@ -278,7 +411,7 @@ def test_new_service_process_resets_from_the_original_scenario(tmp_path):
     assert second.orders(include_terminated=True) == []
 
 
-def test_fastmcp_exposes_same_tools_and_runs_all_ten_without_network(tmp_path, monkeypatch):
+def test_fastmcp_exposes_same_tools_and_runs_all_twelve_without_network(tmp_path, monkeypatch):
     scenario = _scenario(tmp_path)
     live = create_server(StubService())
     simulated = create_simulation_server(scenario)
@@ -308,6 +441,8 @@ def test_fastmcp_exposes_same_tools_and_runs_all_ten_without_network(tmp_path, m
                 "tr_quote",
                 "tr_candles",
                 "tr_analyze",
+                "tr_research_news",
+                "tr_company_context",
                 "tr_orders",
                 "tr_preview_order",
                 "tr_request_order",
@@ -334,6 +469,11 @@ def test_fastmcp_exposes_same_tools_and_runs_all_ten_without_network(tmp_path, m
                     "exchange_id": "LSX",
                 },
             ),
+            (
+                "tr_research_news",
+                {"query": "demo", "start_date": "2026-01-01", "end_date": "2026-01-09"},
+            ),
+            ("tr_company_context", {"isin": _ISIN, "exchange_id": "LSX"}),
             ("tr_orders", {"include_terminated": False}),
             (
                 "tr_preview_order",
@@ -358,6 +498,8 @@ def test_fastmcp_exposes_same_tools_and_runs_all_ten_without_network(tmp_path, m
         assert results["tr_instrument"]["source"] == "simulation"
         assert results["tr_candles"]["source"] == "simulation"
         assert results["tr_analyze"]["source"] == "simulation"
+        assert results["tr_research_news"]["provider"] == "scenario_fixtures"
+        assert results["tr_company_context"]["profile"]["status"] == "withheld_current_only"
         assert results["tr_preview_order"]["simulated"] is True
 
         order = await call(

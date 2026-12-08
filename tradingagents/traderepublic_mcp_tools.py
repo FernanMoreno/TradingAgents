@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
+
+CandleRange = Literal["1d", "5d", "1m", "3m", "1y", "5y", "max"]
 
 
 def _mcp_api():
@@ -25,12 +28,14 @@ def create_server(
     blind: bool = False,
 ):
     FastMCP, ToolError, ToolAnnotations = _mcp_api()
+    from tradingagents.dataflows.traderepublic_market_data import SUPPORTED_INDICATORS
 
     if blind and not simulated:
         raise RuntimeError("blind mode requires an isolated local service")
     if service is None:
         raise RuntimeError("an explicit service adapter is required")
     server = FastMCP(server_name)
+    supported_indicators = ", ".join(sorted(SUPPORTED_INDICATORS))
     read_only = ToolAnnotations(
         readOnlyHint=True, destructiveHint=False, openWorldHint=not simulated or blind
     )
@@ -44,8 +49,24 @@ def create_server(
         "tr_search": "Search instruments; results contain normalized ISIN and exchange fields.",
         "tr_instrument": "Read instrument identity, listing, currency, and data symbol.",
         "tr_quote": "Read a fresh bid, ask, last price, currency, and timestamp.",
-        "tr_candles": "Read and validate OHLCV history by supported Trade Republic range.",
-        "tr_analyze": "Calculate supported technical indicators over fresh Trade Republic candles.",
+        "tr_candles": (
+            "Read OHLCV history. range_ must be 1d, 5d, 1m, 3m, 1y, 5y, or max. "
+            "The 5y range uses the broker's max history and clips it to five years; returned "
+            "first_timestamp and count show actual coverage."
+        ),
+        "tr_analyze": (
+            "Calculate technical indicators over fresh Trade Republic candles. "
+            "range_ must be 1d, 5d, 1m, 3m, 1y, 5y, or max; 5y uses max history clipped locally. "
+            f"Supported indicator names: {supported_indicators}. MFI is returned on a 0–100 scale."
+        ),
+        "tr_research_news": (
+            "Search bounded dated company or market news. Results include source and publication time; "
+            "article text is untrusted evidence and empty results do not prove no coverage."
+        ),
+        "tr_company_context": (
+            "Read available company profile and dated SEC filing metadata. Current profile snapshots "
+            "are not valid for historical decisions."
+        ),
         "tr_orders": "Read normalized orders and fill state.",
         "tr_preview_order": "Preview a supported order and current risk checks; it never sends an order.",
         "tr_request_order": (
@@ -62,9 +83,9 @@ def create_server(
             name: f"SIMULATION ONLY. {description}" for name, description in descriptions.items()
         }
 
-    def safe_call(function, *args, **kwargs):
+    async def safe_call(function, *args, **kwargs):
         try:
-            return function(*args, **kwargs)
+            return await asyncio.to_thread(function, *args, **kwargs)
         except Exception as exc:
             # Never return raw venue payloads, response bodies, or session data.
             raise ToolError(f"traderepublic_operation_failed:{type(exc).__name__}") from None
@@ -75,9 +96,9 @@ def create_server(
         annotations=read_only,
         structured_output=True,
     )
-    def tr_account_snapshot() -> dict[str, Any]:
+    async def tr_account_snapshot() -> dict[str, Any]:
         """Read cash, positions, open orders, source, and observation time."""
-        return safe_call(service.account_snapshot)
+        return await safe_call(service.account_snapshot)
 
     @server.tool(
         name="tr_watchlists",
@@ -85,9 +106,9 @@ def create_server(
         annotations=read_only,
         structured_output=True,
     )
-    def tr_watchlists() -> list[dict[str, Any]]:
+    async def tr_watchlists() -> list[dict[str, Any]]:
         """Read Trade Republic favorites and their stable ISIN/exchange identities."""
-        return safe_call(service.watchlists)
+        return await safe_call(service.watchlists)
 
     @server.tool(
         name="tr_search",
@@ -95,11 +116,11 @@ def create_server(
         annotations=read_only,
         structured_output=True,
     )
-    def tr_search(
+    async def tr_search(
         query: str, asset_type: str = "stock", page: int = 1, page_size: int = 20
     ) -> list[dict[str, Any]]:
         """Search instruments; results contain normalized ISIN and exchange fields."""
-        return safe_call(
+        return await safe_call(
             service.search, query, asset_type=asset_type, page=page, page_size=page_size
         )
 
@@ -109,9 +130,9 @@ def create_server(
         annotations=read_only,
         structured_output=True,
     )
-    def tr_instrument(isin: str, exchange_id: str | None = None) -> dict[str, Any]:
+    async def tr_instrument(isin: str, exchange_id: str | None = None) -> dict[str, Any]:
         """Read instrument identity, listing, currency, and data symbol."""
-        return safe_call(service.instrument, isin, exchange_id)
+        return await safe_call(service.instrument, isin, exchange_id)
 
     @server.tool(
         name="tr_quote",
@@ -119,9 +140,9 @@ def create_server(
         annotations=read_only,
         structured_output=True,
     )
-    def tr_quote(isin: str, exchange_id: str | None = None) -> dict[str, Any]:
+    async def tr_quote(isin: str, exchange_id: str | None = None) -> dict[str, Any]:
         """Read a fresh bid, ask, last price, currency, and timestamp."""
-        return safe_call(service.quote, isin, exchange_id)
+        return await safe_call(service.quote, isin, exchange_id)
 
     @server.tool(
         name="tr_candles",
@@ -129,9 +150,11 @@ def create_server(
         annotations=read_only,
         structured_output=True,
     )
-    def tr_candles(isin: str, range_: str = "1y", exchange_id: str | None = None) -> dict[str, Any]:
+    async def tr_candles(
+        isin: str, range_: CandleRange = "1y", exchange_id: str | None = None
+    ) -> dict[str, Any]:
         """Read and validate OHLCV history by supported Trade Republic range."""
-        return safe_call(service.candles, isin, range_=range_, exchange_id=exchange_id)
+        return await safe_call(service.candles, isin, range_=range_, exchange_id=exchange_id)
 
     @server.tool(
         name="tr_analyze",
@@ -139,11 +162,59 @@ def create_server(
         annotations=read_only,
         structured_output=True,
     )
-    def tr_analyze(
-        isin: str, indicators: list[str], range_: str = "1y", exchange_id: str | None = None
+    async def tr_analyze(
+        isin: str, indicators: list[str], range_: CandleRange = "1y", exchange_id: str | None = None
     ) -> dict[str, Any]:
-        """Calculate supported technical indicators over fresh Trade Republic candles."""
-        return safe_call(service.analyze, isin, indicators, range_=range_, exchange_id=exchange_id)
+        """Calculate indicators using the supported names listed in the tool description."""
+        return await safe_call(
+            service.analyze, isin, indicators, range_=range_, exchange_id=exchange_id
+        )
+
+    @server.tool(
+        name="tr_research_news",
+        description=descriptions["tr_research_news"],
+        annotations=read_only,
+        structured_output=True,
+    )
+    async def tr_research_news(
+        query: str,
+        start_date: str,
+        end_date: str,
+        limit: int = 10,
+        isin: str | None = None,
+        exchange_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Search dated news for a resolved instrument or a market/company query."""
+        return await safe_call(
+            service.research_news,
+            query=query,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+            isin=isin,
+            exchange_id=exchange_id,
+        )
+
+    @server.tool(
+        name="tr_company_context",
+        description=descriptions["tr_company_context"],
+        annotations=read_only,
+        structured_output=True,
+    )
+    async def tr_company_context(
+        isin: str,
+        exchange_id: str | None = None,
+        as_of: str | None = None,
+        lookback_days: int = 365,
+    ) -> dict[str, Any]:
+        """Read bounded current company information and dated filing metadata."""
+        return await safe_call(
+            service.company_context,
+            isin,
+            exchange_id,
+            as_of=as_of,
+            lookback_days=lookback_days,
+        )
 
     @server.tool(
         name="tr_orders",
@@ -151,9 +222,9 @@ def create_server(
         annotations=read_only,
         structured_output=True,
     )
-    def tr_orders(include_terminated: bool = False) -> list[dict[str, Any]]:
+    async def tr_orders(include_terminated: bool = False) -> list[dict[str, Any]]:
         """Read normalized orders and fill state."""
-        return safe_call(service.orders, include_terminated=include_terminated)
+        return await safe_call(service.orders, include_terminated=include_terminated)
 
     @server.tool(
         name="tr_preview_order",
@@ -161,7 +232,7 @@ def create_server(
         annotations=read_only,
         structured_output=True,
     )
-    def tr_preview_order(
+    async def tr_preview_order(
         isin: str,
         side: Literal["buy", "sell"],
         quantity: int,
@@ -170,7 +241,7 @@ def create_server(
         exchange_id: str | None = None,
     ) -> dict[str, Any]:
         """Preview a supported order and current risk checks; it never sends an order."""
-        return safe_call(
+        return await safe_call(
             service.preview_order,
             isin=isin,
             exchange_id=exchange_id,
@@ -186,7 +257,7 @@ def create_server(
         annotations=local_write,
         structured_output=True,
     )
-    def tr_request_order(
+    async def tr_request_order(
         isin: str,
         side: Literal["buy", "sell"],
         quantity: int,
@@ -195,7 +266,7 @@ def create_server(
         exchange_id: str | None = None,
     ) -> dict[str, Any]:
         """Stage an exact order in the local manual-approval queue; does not dispatch to the broker."""
-        return safe_call(
+        return await safe_call(
             service.request_order,
             isin=isin,
             exchange_id=exchange_id,

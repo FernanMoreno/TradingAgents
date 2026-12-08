@@ -89,7 +89,9 @@ def _search_news(query: str, limit: int) -> list:
                        switch="macro_cache")
 
 
-def fetch_news_items(ticker: str, start_date: str, end_date: str) -> list:
+def fetch_news_items(
+    ticker: str, start_date: str, end_date: str, limit: int | None = None
+) -> list:
     """Window-filtered articles for ``ticker`` as structured ``NewsItem`` objects.
 
     Used by the evidence layer, which must see publisher and link separately
@@ -97,7 +99,10 @@ def fetch_news_items(ticker: str, start_date: str, end_date: str) -> list:
     """
     from tradingagents.evidence.models import NewsItem
 
-    news = _raw_ticker_news(normalize_symbol(ticker), get_config()["news_article_limit"])
+    article_limit = limit if limit is not None else get_config()["news_article_limit"]
+    if type(article_limit) is not int or not 1 <= article_limit <= 100:
+        raise ValueError("news limit must be an integer between 1 and 100")
+    news = _raw_ticker_news(normalize_symbol(ticker), article_limit)
     start_dt = datetime.strptime(start_date, "%Y-%m-%d")
     end_dt = datetime.strptime(end_date, "%Y-%m-%d")
     items = []
@@ -105,6 +110,40 @@ def fetch_news_items(ticker: str, start_date: str, end_date: str) -> list:
         data = _extract_article_data(article)
         if in_window(data["pub_date"], start_dt, end_dt):
             items.append(NewsItem(**data))
+    return items
+
+
+def search_news_items(
+    query: str, start_date: str, end_date: str, limit: int = 10
+) -> list:
+    """Search dated market/company articles and return structured ``NewsItem`` values.
+
+    Yahoo search is relevance-ranked and bounded to the requested result count. An
+    empty result therefore does not prove that no article existed in the interval.
+    """
+    from tradingagents.evidence.models import NewsItem
+
+    if not isinstance(query, str) or not query.strip() or len(query) > 160:
+        raise ValueError("news query must contain between 1 and 160 characters")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("news limit must be an integer between 1 and 100")
+    start_dt = datetime.strptime(start_date, "%Y-%m-%d")
+    end_dt = datetime.strptime(end_date, "%Y-%m-%d")
+    if start_dt > end_dt:
+        raise ValueError("news start date must not be after end date")
+
+    items, seen = [], set()
+    for article in _search_news(query.strip(), limit):
+        data = _extract_article_data(article)
+        if not in_window(data["pub_date"], start_dt, end_dt):
+            continue
+        identity = data["link"] or data["title"].casefold()
+        if identity in seen:
+            continue
+        seen.add(identity)
+        items.append(NewsItem(**data))
+        if len(items) >= limit:
+            break
     return items
 
 

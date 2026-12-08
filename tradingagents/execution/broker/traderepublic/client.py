@@ -213,14 +213,17 @@ class TradeRepublicSession:
 
     def __init__(
         self,
-        phone: str,
+        phone: str | None,
         *,
         store: SessionStore | None = None,
         settings: TRSettings | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
-        self.phone = normalize_phone(phone)
         self.store = store if store is not None else default_session_store()
+        self.phone = normalize_phone(phone) if phone else None
+        if self.phone is None and not isinstance(self.store, FileSessionStore):
+            raise ValueError("phone is required for account-keyed session storage")
+        self._store_account = self.phone or "file-session"
         self.settings = settings or TRSettings()
         self._http = httpx.AsyncClient(
             base_url=self.settings.api_url,
@@ -230,11 +233,13 @@ class TradeRepublicSession:
             follow_redirects=False,
             trust_env=False,
         )
-        state = self.store.load(self.phone) or {}
+        state = self.store.load(self._store_account) or {}
         self.device_id = state.get("device_id") or secrets.token_hex(64)
         self._device_info_header = _device_info(self.device_id, self.settings)
         self._restore_cookies(state.get("cookies", []))
-        self._last_refresh: float | None = time.monotonic() if self.has_session else None
+        # A cookie loaded from a store may already be expired. Only a refresh
+        # performed by this client can establish its in-memory freshness time.
+        self._last_refresh: float | None = None
 
     @property
     def has_session(self) -> bool:
@@ -307,7 +312,7 @@ class TradeRepublicSession:
             ))
 
     def _persist(self) -> None:
-        self.store.save(self.phone, {
+        self.store.save(self._store_account, {
             "version": 1,
             "device_id": self.device_id,
             "cookies": self._serialize_cookies(),
@@ -324,6 +329,8 @@ class TradeRepublicSession:
         return body if isinstance(body, dict) else {}
 
     async def start_login(self, pin: str) -> LoginChallenge:
+        if self.phone is None:
+            raise ValueError("phone is required to sign in")
         if not isinstance(pin, str) or not pin or len(pin) > 256:
             raise ValueError("PIN/password must not be empty")
         self._http.cookies.clear()
@@ -406,7 +413,7 @@ class TradeRepublicSession:
         response = await self._http.get("/api/v1/auth/web/session", headers=self._headers())
         if response.status_code >= 400:
             self._http.cookies.clear()
-            self.store.delete(self.phone)
+            self.store.delete(self._store_account)
             raise RuntimeError("Trade Republic session expired; sign in again")
         self._last_refresh = time.monotonic()
         self._persist()
@@ -432,7 +439,7 @@ class TradeRepublicSession:
 
     async def logout(self) -> None:
         self._http.cookies.clear()
-        self.store.delete(self.phone)
+        self.store.delete(self._store_account)
         self._last_refresh = None
 
     async def aclose(self) -> None:
@@ -625,6 +632,9 @@ class TradeRepublicClient:
 
     async def cash(self):
         return await self._query({"type": "cash"})
+
+    async def available_cash(self):
+        return await self._query({"type": "availableCash"})
 
     async def portfolio(self):
         account = self._account or await self.account()

@@ -135,6 +135,7 @@ def fetch_history(
             raise SimulationError(f"provider data for {symbol} is missing: {', '.join(missing)}")
 
         rows: list[tuple[str, float, float, float, float, int]] = []
+        rejected_invalid_ohlc_rows: list[str] = []
         try:
             for index_value, row in frame.iterrows():
                 try:
@@ -148,6 +149,10 @@ def fetch_history(
                 if values["Volume"] < 0 or values["Volume"] != int(values["Volume"]):
                     raise SimulationError(f"provider returned invalid volume for {symbol}")
                 timestamp = _timestamp_for_index(index_value)
+                if (values["High"] < max(values["Open"], values["Low"], values["Close"])
+                        or values["Low"] > min(values["Open"], values["High"], values["Close"])):
+                    rejected_invalid_ohlc_rows.append(timestamp)
+                    continue
                 rows.append((timestamp, values["Open"], values["High"], values["Low"],
                              values["Close"], int(values["Volume"])))
         except SimulationError:
@@ -184,6 +189,7 @@ def fetch_history(
             "rows": len(rows),
             "first_timestamp": rows[0][0],
             "last_timestamp": rows[-1][0],
+            "rejected_invalid_ohlc_rows": rejected_invalid_ohlc_rows,
             "sha256": csv_hash,
         }
         metadata_path.write_text(

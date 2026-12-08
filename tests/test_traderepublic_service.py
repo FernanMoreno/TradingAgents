@@ -1,9 +1,11 @@
 import asyncio
 import time
+from datetime import datetime, timedelta, timezone
 
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.broker.fake import FakeBroker
 from tradingagents.execution.broker.port import BrokerUnknownResult
+from tradingagents.execution.broker.traderepublic.models import Candle, InstrumentIdentity
 from tradingagents.execution.broker.traderepublic.service import TradeRepublicService
 from tradingagents.execution.config import ExecutionConfig, HardLimits
 from tradingagents.execution.models import IntentState
@@ -111,6 +113,44 @@ def test_preview_is_read_only_and_returns_quote_provenance(tmp_path):
     assert preview["quote"]["currency"] == "EUR"
     assert broker.orders == {}
     assert store.list_by_state(IntentState.PENDING_APPROVAL) == []
+
+
+def test_five_year_history_uses_max_then_clips_and_reports_coverage():
+    instrument = InstrumentIdentity(
+        isin="DE0007164600", exchange_id="LSX", ticker="SAP", currency="EUR"
+    )
+    start = datetime(2014, 12, 1, tzinfo=timezone.utc)
+    bars = [
+        Candle(timestamp=start + timedelta(days=index), open=100, high=101, low=99,
+               close=100, volume=1000)
+        for index in range(4383)
+    ]
+    requested_ranges = []
+
+    class HistoryProvider:
+        async def instrument(self, isin, exchange_id=None):
+            return instrument
+
+        async def candles(self, isin, range_, exchange_id=None):
+            requested_ranges.append(range_)
+            return bars
+
+    provider = HistoryProvider()
+    service = TradeRepublicService(broker=object(), max_candle_age_seconds=20 * 365 * 86400)
+    service._provider_call = lambda callback: asyncio.run(callback(provider))
+
+    result = service.candles("DE0007164600", range_="5y", exchange_id="LSX")
+    analysis = service.analyze(
+        "DE0007164600", ["close_200_sma"], range_="5y", exchange_id="LSX"
+    )
+
+    assert requested_ranges == ["max", "max"]
+    assert result["requested_range"] == "5y"
+    assert result["first_timestamp"] >= (
+        bars[-1].timestamp - timedelta(days=1827)
+    ).isoformat()
+    assert analysis["requested_range"] == "5y"
+    assert analysis["candle_count"] == result["count"]
 
 
 def test_order_request_queues_manual_approval_without_sending_to_broker(tmp_path):

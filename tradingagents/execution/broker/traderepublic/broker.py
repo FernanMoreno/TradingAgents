@@ -18,6 +18,7 @@ from tradingagents.execution.broker.port import (
     ModeMismatch,
 )
 from tradingagents.execution.broker.traderepublic.client import (
+    FileSessionStore,
     TradeRepublicClient,
     TradeRepublicSession,
     TRSettings,
@@ -86,10 +87,23 @@ class TradeRepublicBroker:
 
     @staticmethod
     def _default_client():
-        phone = os.environ.get("TRADINGAGENTS_TR_PHONE", "").strip()
-        if not phone:
-            raise BrokerError("set TRADINGAGENTS_TR_PHONE and sign in with the Trade Republic CLI")
-        session = TradeRepublicSession(phone, store=default_session_store(), settings=TRSettings())
+        phone = os.environ.get("TRADINGAGENTS_TR_PHONE", "").strip() or None
+        store_kind = os.environ.get("TRADINGAGENTS_TR_SESSION_STORE", "keyring").strip().lower()
+        if store_kind == "file":
+            store = default_session_store()
+        elif store_kind == "keyring":
+            if phone is None:
+                raise BrokerError(
+                    "set TRADINGAGENTS_TR_PHONE for keyring sessions or select the private file session store"
+                )
+            store = default_session_store()
+        else:
+            store = default_session_store()
+        if phone is None and not isinstance(store, FileSessionStore):
+            raise BrokerError(
+                "set TRADINGAGENTS_TR_PHONE for account-keyed sessions or select the private file session store"
+            )
+        session = TradeRepublicSession(phone, store=store, settings=TRSettings())
         if not session.has_session:
             raise BrokerError("Trade Republic session is missing; sign in with the Trade Republic CLI")
         return TradeRepublicClient(session)

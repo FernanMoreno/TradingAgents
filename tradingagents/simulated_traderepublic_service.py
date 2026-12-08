@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import json
+import os
+import tempfile
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from threading import RLock
@@ -30,7 +33,6 @@ from tradingagents.simulation.scenario import Instrument, Scenario, SimulationEr
 _CENT = Decimal("0.01")
 _BPS = Decimal("10000")
 _PRICE_QUANTUM = Decimal("0.00000001")
-_RANGES = {"1d", "5d", "1m", "3m", "1y", "max"}
 _ASSET_TYPES = {"stock", "fund", "derivative", "crypto", "bond"}
 _ACTIVE_ORDER_STATES = {"open", "partially_filled"}
 
@@ -54,9 +56,20 @@ class SimulatedTradeRepublicService:
     Creating a new service reloads the scenario's starting balances.
     """
 
-    def __init__(self, scenario_path: str | Path, *, blind: bool = False):
+    def __init__(
+        self,
+        scenario_path: str | Path,
+        *,
+        blind: bool = False,
+        as_of: str | datetime | None = None,
+        portfolio_state: dict[str, Any] | None = None,
+        defer_fills: bool = False,
+        order_log_path: str | Path | None = None,
+    ):
         self.scenario: Scenario = load_scenario(scenario_path)
         self.blind = blind
+        self.defer_fills = defer_fills
+        self.order_log_path = Path(order_log_path).expanduser().resolve() if order_log_path else None
         self.source = "trade_republic" if blind else "simulation"
         self._lock = RLock()
         self._identity_by_symbol: dict[str, InstrumentIdentity] = {}
@@ -94,20 +107,105 @@ class SimulatedTradeRepublicService:
             self._identity_by_symbol[symbol] = identity
             self._symbol_by_identity[key] = symbol
 
-        self._cash = _money(self.scenario.initial_cash)
+        self._latest_available = max(
+            candle.when
+            for instrument in self.scenario.instruments.values()
+            for candle in instrument.candles
+        )
+        self._as_of = self._parse_as_of(as_of) if as_of is not None else self._latest_available
+        if self._as_of > self._latest_available:
+            self._as_of = self._latest_available
         self._positions = {
             symbol: qty for symbol, qty in self.scenario.initial_positions.items() if qty > 0
         }
         self._average_cost = {
             symbol: self.scenario.initial_prices[symbol] for symbol in self._positions
         }
+        self._cash = _money(self.scenario.initial_cash)
         self._orders: dict[str, dict[str, Any]] = {}
         self._next_order_number = 1
-        self._as_of = max(
-            candle.when
-            for instrument in self.scenario.instruments.values()
-            for candle in instrument.candles
+        if portfolio_state is not None:
+            self._load_portfolio_state(portfolio_state)
+
+    @staticmethod
+    def _parse_as_of(value: str | datetime) -> datetime:
+        if isinstance(value, datetime):
+            parsed = value
+        elif isinstance(value, str):
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                raise ValueError("as_of must be an ISO timestamp") from None
+        else:
+            raise ValueError("as_of must be an ISO timestamp")
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    def _load_portfolio_state(self, state: dict[str, Any]) -> None:
+        allowed = {"cash", "positions", "average_cost", "orders", "next_order_number"}
+        if not isinstance(state, dict) or state.keys() - allowed:
+            raise ValueError("portfolio_state has unsupported fields")
+        cash = Decimal(str(state.get("cash")))
+        if not cash.is_finite() or cash < 0:
+            raise ValueError("portfolio_state.cash must be a finite non-negative amount")
+        positions = state.get("positions", {})
+        average_cost = state.get("average_cost", {})
+        orders = state.get("orders", [])
+        if not isinstance(positions, dict) or not isinstance(average_cost, dict):
+            raise ValueError("portfolio_state positions and average_cost must be objects")
+        if not isinstance(orders, list):
+            raise ValueError("portfolio_state.orders must be a list")
+        parsed_positions: dict[str, int] = {}
+        parsed_costs: dict[str, Decimal] = {}
+        for raw_symbol, raw_quantity in positions.items():
+            symbol = str(raw_symbol).upper()
+            if symbol not in self.scenario.instruments or type(raw_quantity) is not int or raw_quantity <= 0:
+                raise ValueError("portfolio_state contains an invalid position")
+            cost = Decimal(str(average_cost.get(symbol)))
+            if not cost.is_finite() or cost <= 0:
+                raise ValueError("portfolio_state needs a positive average cost for every position")
+            parsed_positions[symbol] = raw_quantity
+            parsed_costs[symbol] = cost
+        if set(average_cost) - set(parsed_positions):
+            raise ValueError("portfolio_state average_cost contains an unheld symbol")
+        parsed_orders: dict[str, dict[str, Any]] = {}
+        max_order_number = 0
+        for raw_order in orders:
+            if not isinstance(raw_order, dict):
+                raise ValueError("portfolio_state order must be an object")
+            symbol = str(raw_order.get("symbol", "")).upper()
+            order_id = raw_order.get("order_id") or raw_order.get("id")
+            status = raw_order.get("status")
+            if symbol not in self.scenario.instruments or not isinstance(order_id, str):
+                raise ValueError("portfolio_state contains an invalid order")
+            if status not in {"open", "partially_filled", "filled", "cancelled", "rejected"}:
+                raise ValueError("portfolio_state order has an unsupported status")
+            order = dict(raw_order)
+            order["order_id"] = order_id
+            order["id"] = order_id
+            order["limit_price"] = (
+                Decimal(str(order["limit_price"])) if order.get("limit_price") is not None else None
+            )
+            order["fees"] = Decimal(str(order.get("fees", 0)))
+            order["slippage_cost"] = Decimal(str(order.get("slippage_cost", 0)))
+            parsed_orders[order_id] = order
+            suffix = order_id.rsplit("-", 1)[-1]
+            if suffix.isdigit():
+                max_order_number = max(max_order_number, int(suffix))
+        self._cash = _money(cash)
+        self._positions = parsed_positions
+        self._average_cost = parsed_costs
+        self._orders = parsed_orders
+        self._next_order_number = max(
+            int(state.get("next_order_number", 1)), max_order_number + 1
         )
+
+    def _available_bars(self, instrument: Instrument):
+        bars = [bar for bar in instrument.candles if bar.when <= self._as_of]
+        if not bars:
+            raise ValueError("no simulated candle is available at or before the evaluator date")
+        return bars
 
     def _resolve(
         self, isin: str, exchange_id: str | None = None
@@ -134,7 +232,34 @@ class SimulatedTradeRepublicService:
         return symbol, self.scenario.instruments[symbol], self._identity_by_symbol[symbol]
 
     def _last_bar(self, instrument: Instrument):
-        return instrument.candles[-1]
+        return self._available_bars(instrument)[-1]
+
+    def _write_order_log(self, order: dict[str, Any]) -> None:
+        if self.order_log_path is None:
+            return
+        self.order_log_path.parent.mkdir(parents=True, exist_ok=True)
+        records = []
+        if self.order_log_path.is_file():
+            records = json.loads(self.order_log_path.read_text(encoding="utf-8"))
+            if not isinstance(records, list):
+                raise ValueError("order log must contain a JSON list")
+        records.append({
+            key: (str(value) if isinstance(value, Decimal) else value)
+            for key, value in order.items()
+        })
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=self.order_log_path.parent,
+                prefix=f".{self.order_log_path.name}.", delete=False,
+            ) as handle:
+                json.dump(records, handle, sort_keys=True, separators=(",", ":"))
+                handle.write("\n")
+                temporary = handle.name
+            os.replace(temporary, self.order_log_path)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
 
     def _opaque_id(self, prefix: str, sequence: int) -> str:
         return str(uuid4()) if self.blind else f"{prefix}-{sequence:06d}"
@@ -315,7 +440,7 @@ class SimulatedTradeRepublicService:
 
     @staticmethod
     def _range_start(range_: str, end: datetime) -> datetime | None:
-        days = {"1d": 1, "5d": 5, "1m": 31, "3m": 92, "1y": 366}
+        days = {"1d": 1, "5d": 5, "1m": 31, "3m": 92, "1y": 366, "5y": 1827}
         if range_ not in {*days, "max"}:
             raise ValueError("unsupported simulated candle range")
         return None if range_ == "max" else end - timedelta(days=days[range_])
@@ -323,7 +448,10 @@ class SimulatedTradeRepublicService:
     def _selected_candles(self, instrument: Instrument, range_: str) -> list[TRCandle]:
         end = self._last_bar(instrument).when
         start = self._range_start(range_, end)
-        selected = [bar for bar in instrument.candles if start is None or bar.when >= start]
+        selected = [
+            bar for bar in self._available_bars(instrument)
+            if start is None or bar.when >= start
+        ]
         if not selected:
             selected = [self._last_bar(instrument)]
         return [
@@ -344,13 +472,16 @@ class SimulatedTradeRepublicService:
     ) -> dict[str, Any]:
         _symbol, instrument, identity = self._resolve(isin, exchange_id)
         candles = self._selected_candles(instrument, range_)
-        return {
+        result = {
             "instrument": self._identity_values(identity),
             "source": self.source,
+            "requested_range": range_,
+            "first_timestamp": candles[0].timestamp.isoformat(),
             "as_of": candles[-1].timestamp.isoformat(),
             "candles": [_json(candle) for candle in candles],
             "count": len(candles),
         }
+        return result
 
     def analyze(
         self,
@@ -364,7 +495,155 @@ class SimulatedTradeRepublicService:
         candles = self._selected_candles(instrument, range_)
         frame = candles_to_frame(identity, candles)
         frame.attrs["source"] = self.source
-        return calculate_indicators(frame, indicators)
+        result = calculate_indicators(frame, indicators)
+        result["calculated_at"] = self._as_of.isoformat()
+        result.update({
+            "requested_range": range_,
+            "first_timestamp": candles[0].timestamp.isoformat(),
+            "candle_count": len(candles),
+        })
+        return result
+
+    def _research_item(self, item) -> dict[str, Any]:
+        result = {
+            "title": item.title,
+            "summary": item.summary,
+            "publisher": item.provider,
+            "url": item.url,
+            "published_at": item.published_at.isoformat() if item.published_at else None,
+            "observed_at": item.observed_at.isoformat() if item.observed_at else None,
+            "retrieved_at": item.retrieved_at.isoformat() if item.retrieved_at else None,
+            "provider": item.provider,
+            "vintage": item.vintage,
+            "content_is_untrusted": True,
+        }
+        if item.payload is not None:
+            result["payload"] = item.payload
+        return result
+
+    def _eligible_research(self, *, kind: str, isin: str | None = None):
+        result = []
+        for item in self.scenario.research:
+            if item.kind != kind or item.vintage != "point_in_time":
+                continue
+            if item.instrument_isin not in (None, isin):
+                continue
+            event_time = item.published_at or item.observed_at
+            if event_time is None or event_time > self._as_of:
+                continue
+            if item.retrieved_at is None or item.retrieved_at > self._as_of:
+                continue
+            result.append(item)
+        return result
+
+    def research_news(
+        self,
+        *,
+        query: str,
+        start_date: str,
+        end_date: str,
+        limit: int = 10,
+        isin: str | None = None,
+        exchange_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(query, str) or not query.strip() or len(query) > 160:
+            raise ValueError("research query must contain between 1 and 160 characters")
+        if type(limit) is not int or not 1 <= limit <= 20:
+            raise ValueError("research limit must be between 1 and 20")
+        try:
+            start = datetime.fromisoformat(start_date).date()
+            requested_end = datetime.fromisoformat(end_date).date()
+        except (TypeError, ValueError):
+            raise ValueError("research dates must use YYYY-MM-DD") from None
+        if start > requested_end:
+            raise ValueError("research start date must not be after end date")
+        subject: dict[str, Any] = {"query": query.strip()}
+        if isin is not None:
+            _symbol, _instrument, identity = self._resolve(isin, exchange_id)
+            subject = {
+                "isin": identity.isin,
+                "exchange_id": identity.exchange_id,
+                "ticker": identity.ticker,
+                "name": identity.name,
+            }
+        cutoff_date = min(self._as_of.date(), requested_end)
+        terms = query.strip().casefold()
+        candidates = [
+            *self._eligible_research(kind="news", isin=isin),
+            *self._eligible_research(kind="macro"),
+        ]
+        items = []
+        for record in candidates:
+            if record.published_at is None or not start <= record.published_at.date() <= cutoff_date:
+                continue
+            searchable = " ".join((record.query or "", record.title or "", record.summary or "")).casefold()
+            if terms not in searchable and not all(term in searchable for term in terms.split()):
+                continue
+            items.append(self._research_item(record))
+        items.sort(key=lambda row: row["published_at"] or "", reverse=True)
+        items = items[:limit]
+        return {
+            "status": "available" if items else "coverage_unknown",
+            "provider": "scenario_fixtures",
+            "retrieved_at": self._as_of.isoformat(),
+            "requested_window": {"from": start.isoformat(), "to": cutoff_date.isoformat()},
+            "subject": subject,
+            "coverage_note": (
+                "Local dated fixtures are bounded and may have incomplete provider coverage."
+                if items else "No eligible local fixture matched; this does not prove no news existed."
+            ),
+            "items": items,
+        }
+
+    def company_context(
+        self,
+        isin: str,
+        exchange_id: str | None = None,
+        *,
+        as_of: str | None = None,
+        lookback_days: int = 365,
+    ) -> dict[str, Any]:
+        _symbol, _instrument, identity = self._resolve(isin, exchange_id)
+        if type(lookback_days) is not int or not 1 <= lookback_days <= 3650:
+            raise ValueError("lookback_days must be between 1 and 3650")
+        requested = self._parse_as_of(as_of) if as_of else self._as_of
+        cutoff = min(requested, self._as_of)
+        start = cutoff - timedelta(days=lookback_days)
+        filings = [
+            self._research_item(item)
+            for item in self._eligible_research(kind="filing", isin=identity.isin)
+            if item.published_at is not None and start <= item.published_at <= cutoff
+        ]
+        fundamentals = [
+            self._research_item(item)
+            for item in self._eligible_research(kind="fundamental", isin=identity.isin)
+            if item.observed_at is not None and start <= item.observed_at <= cutoff
+        ]
+        profile = {
+            "provider": "scenario_fixtures",
+            "vintage": "point_in_time" if fundamentals else "current_snapshot",
+            "eligible_for_historical_decisions": bool(fundamentals),
+            "status": "available" if fundamentals else "withheld_current_only",
+            "content": json.dumps(fundamentals, ensure_ascii=False, separators=(",", ":"))
+            if fundamentals else None,
+        }
+        return {
+            "instrument": {
+                "isin": identity.isin,
+                "exchange_id": identity.exchange_id,
+                "ticker": identity.ticker,
+                "name": identity.name,
+                "research_symbol": identity.data_symbol or identity.ticker,
+            },
+            "as_of": cutoff.isoformat(),
+            "retrieved_at": cutoff.isoformat(),
+            "profile": profile,
+            "filings": {"status": "available" if filings else "coverage_unknown", "items": filings[:20]},
+            "coverage_note": (
+                "Only local point-in-time fixtures observed by this date are eligible. "
+                "Current snapshots and unknown-vintage records are withheld."
+            ),
+        }
 
     def _order_snapshot(self, order: dict[str, Any]) -> OrderSnapshot:
         return OrderSnapshot(
@@ -556,8 +835,10 @@ class SimulatedTradeRepublicService:
                 Decimal(self._last_bar(instrument).volume)
                 * self.scenario.fill_model["max_participation_pct"]
             )
-            filled_quantity = min(quantity, capacity) if marketable else 0
-            if order_type == "market" and capacity == 0:
+            filled_quantity = (
+                0 if self.defer_fills else min(quantity, capacity) if marketable else 0
+            )
+            if order_type == "market" and capacity == 0 and not self.defer_fills:
                 self._next_order_number += 1
                 order = {
                     "order_id": order_id,
@@ -623,6 +904,7 @@ class SimulatedTradeRepublicService:
             )
             order = {
                 "order_id": order_id,
+                "id": order_id,
                 "client_process_id": client_order_id,
                 "symbol": symbol,
                 "side": side,
@@ -634,9 +916,14 @@ class SimulatedTradeRepublicService:
                 "fill_price": execution_price if filled_quantity else None,
                 "fees": fee,
                 "slippage_cost": slippage_cost,
+                "created_timestamp": self._as_of.isoformat(),
+                "wait_bars": 0,
+                "fixed_fee_charged": False,
             }
             self._orders[order_id] = order
             self._next_order_number += 1
+            if self.defer_fills:
+                self._write_order_log(order)
             result = {
                 "state": status,
                 "reason": (
@@ -644,6 +931,8 @@ class SimulatedTradeRepublicService:
                     if self.blind and filled_quantity
                     else "simulated_fill"
                     if filled_quantity
+                    else "deferred_until_next_candle"
+                    if self.defer_fills
                     else "limit_not_marketable"
                 ),
                 "intent_id": preview["intent"]["intent_id"],
