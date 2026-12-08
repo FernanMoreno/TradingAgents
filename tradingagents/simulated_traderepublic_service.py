@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -18,6 +19,12 @@ from tradingagents.dataflows.traderepublic_market_data import (
     calculate_indicators,
     candles_to_frame,
 )
+from tradingagents.evaluation.decision_context import (
+    DecisionMemoryRecord,
+    DecisionRecordInput,
+    build_decision_context,
+    normalize_candidate_isins,
+)
 from tradingagents.execution.broker.traderepublic.models import (
     AccountSnapshot,
     Candle as TRCandle,
@@ -27,6 +34,13 @@ from tradingagents.execution.broker.traderepublic.models import (
     PositionSnapshot,
     QuoteSnapshot,
     WatchlistSnapshot,
+)
+from tradingagents.execution.config import DecisionContextPolicy
+from tradingagents.research.models import (
+    CandidateResearchResponse,
+    ResearchBundle,
+    ResearchCoverageGap,
+    ResearchItem,
 )
 from tradingagents.simulation.scenario import Instrument, Scenario, SimulationError, load_scenario
 
@@ -65,11 +79,15 @@ class SimulatedTradeRepublicService:
         portfolio_state: dict[str, Any] | None = None,
         defer_fills: bool = False,
         order_log_path: str | Path | None = None,
+        decision_journal_path: str | Path | None = None,
     ):
         self.scenario: Scenario = load_scenario(scenario_path)
         self.blind = blind
         self.defer_fills = defer_fills
         self.order_log_path = Path(order_log_path).expanduser().resolve() if order_log_path else None
+        self.decision_journal_path = (
+            Path(decision_journal_path).expanduser().resolve() if decision_journal_path else None
+        )
         self.source = "trade_republic" if blind else "simulation"
         self._lock = RLock()
         self._identity_by_symbol: dict[str, InstrumentIdentity] = {}
@@ -260,6 +278,158 @@ class SimulatedTradeRepublicService:
         finally:
             if temporary and os.path.exists(temporary):
                 os.unlink(temporary)
+
+    def _decision_events(self) -> list[dict[str, Any]]:
+        if self.decision_journal_path is None or not self.decision_journal_path.is_file():
+            return []
+        try:
+            events = json.loads(self.decision_journal_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("decision journal is unreadable") from None
+        if not isinstance(events, list) or any(not isinstance(item, dict) for item in events):
+            raise ValueError("decision journal has an invalid format")
+        return events
+
+    def _append_decision_event(self, event: dict[str, Any]) -> bool:
+        if self.decision_journal_path is None:
+            raise ValueError("decision journal is not configured")
+        with self._lock:
+            events = self._decision_events()
+            event_key = (event.get("event_type"), event.get("decision_id"), event.get("observed_at"))
+            for existing in events:
+                existing_key = (
+                    existing.get("event_type"), existing.get("decision_id"), existing.get("observed_at")
+                )
+                if existing_key == event_key:
+                    if existing == event:
+                        return False
+                    raise ValueError("decision journal event conflicts with an existing event")
+            events.append(event)
+            self.decision_journal_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    "w", encoding="utf-8", dir=self.decision_journal_path.parent,
+                    prefix=f".{self.decision_journal_path.name}.", delete=False,
+                ) as handle:
+                    json.dump(events, handle, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                    handle.write("\n")
+                    temporary = handle.name
+                os.replace(temporary, self.decision_journal_path)
+            finally:
+                if temporary is not None and os.path.exists(temporary):
+                    os.unlink(temporary)
+        return True
+
+    def _decision_records(self) -> list[dict[str, Any]]:
+        records: dict[str, dict[str, Any]] = {}
+        for event in self._decision_events():
+            observed_raw = event.get("observed_at")
+            if not isinstance(observed_raw, str):
+                continue
+            try:
+                observed = self._parse_as_of(observed_raw)
+            except ValueError:
+                continue
+            if observed > self._as_of:
+                continue
+            decision_id = event.get("decision_id")
+            if event.get("event_type") == "decision" and isinstance(event.get("record"), dict):
+                try:
+                    record = DecisionMemoryRecord.model_validate(event["record"])
+                except ValidationError:
+                    continue
+                if record.as_of <= self._as_of:
+                    records[record.decision_id] = record.model_dump(mode="json")
+            elif event.get("event_type") == "outcome" and decision_id in records:
+                outcome = event.get("outcome")
+                if outcome in {
+                    "pending", "filled", "partially_filled", "expired", "canceled", "rejected", "unknown",
+                }:
+                    records[decision_id]["outcome"] = outcome
+        return sorted(records.values(), key=lambda item: (item["as_of"], item["decision_id"]), reverse=True)
+
+    def decision_context(self, candidate_isins: list[str] | None = None) -> dict[str, Any]:
+        """Return current account truth and bounded prior decision records."""
+        account = self.account_snapshot()
+        candidate_briefs = []
+        for isin in normalize_candidate_isins(candidate_isins):
+            try:
+                instrument = self.instrument(isin)
+            except (ValueError, SimulationError):
+                candidate_briefs.append({
+                    "isin": isin,
+                    "status": "unavailable",
+                    "coverage_gaps": ["instrument identity is not in the permitted scenario universe"],
+                })
+                continue
+            candidate_briefs.append({
+                "instrument": instrument,
+                "status": "identity_only",
+                "coverage_gaps": [
+                    "request quote, candles, indicators, news, and company context separately"
+                ],
+            })
+        mandate = {
+            "currency": self.scenario.currency,
+            "permitted_universe": sorted(self.scenario.instruments),
+            "max_participation_pct": float(self.scenario.fill_model["max_participation_pct"]),
+            "maximum_wait_bars": self.scenario.fill_model["max_wait_bars"],
+            "order_changes_require_preview": True,
+            "approval_mode": "tool_request",
+        }
+        context = build_decision_context(
+            account_snapshot=account,
+            risk_mandate=mandate,
+            candidate_briefs=candidate_briefs,
+            records=self._decision_records(),
+            decision_time=self._as_of,
+            policy=DecisionContextPolicy(**self.scenario.decision_context),
+        )
+        context["coverage_note"] = (
+            "Candidate research is requested separately; prior records are limited to this run."
+        )
+        return context
+
+    def record_decision(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Append a bounded decision assertion at the evaluator-owned timestamp."""
+        try:
+            supplied = DecisionRecordInput.model_validate(record)
+        except ValidationError as exc:
+            raise ValueError(f"invalid decision record ({len(exc.errors())} fields)") from None
+        validated = DecisionMemoryRecord(
+            **supplied.model_dump(),
+            as_of=self._as_of,
+            created_at=self._as_of,
+            source_fingerprint=self.scenario.fingerprint,
+        )
+        saved = validated.model_dump(mode="json")
+        recorded = self._append_decision_event({
+            "event_type": "decision",
+            "decision_id": validated.decision_id,
+            "observed_at": self._as_of.isoformat().replace("+00:00", "Z"),
+            "record": saved,
+        })
+        return {"recorded": recorded, "decision_id": validated.decision_id}
+
+    def record_decision_outcome(self, decision_id: str, outcome: str) -> dict[str, Any]:
+        allowed = {"pending", "filled", "partially_filled", "expired", "canceled", "rejected", "unknown"}
+        if outcome not in allowed or not isinstance(decision_id, str) or not decision_id.strip():
+            raise ValueError("decision outcome is invalid")
+        record = next(
+            (item for item in self._decision_records() if item["decision_id"] == decision_id.strip()), None
+        )
+        if record is None:
+            raise ValueError("decision journal outcome has no decision record")
+        if self._parse_as_of(record["as_of"]) > self._as_of:
+            raise ValueError("decision journal outcome cannot be observed before its decision")
+        recorded = self._append_decision_event({
+            "event_type": "outcome",
+            "decision_id": decision_id.strip(),
+            "observed_at": self._as_of.isoformat().replace("+00:00", "Z"),
+            "outcome": outcome,
+        })
+        return {"recorded": recorded, "decision_id": decision_id.strip(), "outcome": outcome}
 
     def _opaque_id(self, prefix: str, sequence: int) -> str:
         return str(uuid4()) if self.blind else f"{prefix}-{sequence:06d}"
@@ -645,6 +815,156 @@ class SimulatedTradeRepublicService:
             ),
         }
 
+    def research_bundle(
+        self,
+        isin: str,
+        exchange_id: str | None = None,
+        *,
+        range_: str = "1y",
+        indicators: list[str] | None = None,
+        news_query: str | None = None,
+        news_start_date: str | None = None,
+        news_end_date: str | None = None,
+        news_limit: int = 10,
+        company_lookback_days: int = 365,
+    ) -> dict[str, Any]:
+        """Return the same bounded candidate bundle using scenario data only."""
+        from tradingagents.dataflows.traderepublic_market_data import SUPPORTED_INDICATORS
+
+        if indicators is None:
+            indicators = ["rsi", "macd"]
+        if not isinstance(indicators, list) or not indicators or any(
+            not isinstance(value, str) or value.strip().lower() not in SUPPORTED_INDICATORS
+            for value in indicators
+        ):
+            raise ValueError("research bundle indicators must be supported non-empty names")
+        if type(news_limit) is not int or not 1 <= news_limit <= 20:
+            raise ValueError("research bundle news_limit must be between 1 and 20")
+        if type(company_lookback_days) is not int or not 1 <= company_lookback_days <= 3650:
+            raise ValueError("company_lookback_days must be between 1 and 3650")
+
+        identity = self.instrument(isin, exchange_id)
+        now = self._as_of
+        end_date = news_end_date or now.date().isoformat()
+        start_date = news_start_date or (now.date() - timedelta(days=30)).isoformat()
+        query = news_query or identity.get("name") or identity.get("ticker") or identity["isin"]
+        account = dict(self.account_snapshot())
+        account.pop("account_key", None)
+        favorites = self.watchlists()
+        quote = self.quote(isin, exchange_id)
+        candle_data = self.candles(isin, range_=range_, exchange_id=exchange_id)
+        analysis = self.analyze(isin, indicators, range_=range_, exchange_id=exchange_id)
+        news = self.research_news(
+            query=query, start_date=start_date, end_date=end_date, limit=news_limit,
+            isin=isin, exchange_id=exchange_id,
+        )
+        context = self.company_context(
+            isin, exchange_id, as_of=now.isoformat(), lookback_days=company_lookback_days,
+        )
+
+        def fixture_item(row: dict[str, Any], kind: str) -> ResearchItem | None:
+            provider = str(row.get("provider") or "scenario_fixtures")
+            url = row.get("url")
+            if not isinstance(url, str) or not url.lower().startswith(("https://", "http://")):
+                url = None
+            content = {
+                key: value for key, value in {
+                    "title": row.get("title"),
+                    "summary": row.get("summary"),
+                    "payload": row.get("payload"),
+                }.items() if value is not None
+            }
+            if not content:
+                return None
+            try:
+                return ResearchItem(
+                    instrument_isin=row.get("instrument_isin") or identity["isin"],
+                    exchange_id=row.get("exchange_id") or identity["exchange_id"],
+                    provider=provider,
+                    source_name=str(row.get("publisher") or provider)[:160],
+                    source_url=url,
+                    retrieved_at=row.get("retrieved_at") or now,
+                    observed_at=row.get("observed_at"),
+                    published_at=row.get("published_at"),
+                    kind=kind,
+                    content=content,
+                    vintage=row.get("vintage") or "unknown",
+                    status="available",
+                )
+            except Exception:
+                return None
+
+        news_items = [
+            item for row in news.get("items", [])
+            if (item := fixture_item(row, "news")) is not None
+        ]
+        company_items: list[ResearchItem] = []
+        for row in context.get("filings", {}).get("items", []):
+            item = fixture_item(row, "filing")
+            if item is not None:
+                company_items.append(item)
+        for row in context.get("fundamentals", []):
+            item = fixture_item(row, "fundamental")
+            if item is not None:
+                company_items.append(item)
+
+        gaps = []
+        for source in (news, context):
+            for gap in source.get("coverage_gaps", []):
+                if isinstance(gap, dict):
+                    provider = str(gap.get("provider") or "scenario_fixtures")
+                    gaps.append({
+                        "provider": provider,
+                        "source_name": provider,
+                        "reason": str(gap.get("reason") or "coverage_gap"),
+                    })
+        if context.get("profile", {}).get("status") == "withheld_current_only":
+            gaps.append({"provider": "scenario_fixtures", "source_name": "scenario_fixtures",
+                         "reason": "current_only"})
+        if news.get("status") == "coverage_unknown":
+            gaps.append({"provider": "scenario_fixtures", "source_name": "scenario_fixtures",
+                         "reason": "news_coverage_unknown"})
+
+        fields = {name: identity[name] for name in (
+            "isin", "exchange_id", "ticker", "name", "currency", "data_symbol",
+        ) if identity.get(name) is not None}
+        candidate_payload = {
+            "instrument": fields,
+            "decision_time": now.isoformat(),
+            "quote": quote,
+            "history": candle_data.get("candles", []),
+            "indicators": analysis,
+            "news": [item.model_dump(mode="json") for item in news_items],
+            "company_context": [item.model_dump(mode="json") for item in company_items],
+            "coverage_gaps": [],
+        }
+        for gap in gaps:
+            try:
+                candidate_payload["coverage_gaps"].append(ResearchCoverageGap.model_validate(gap).model_dump(mode="json"))
+            except Exception:
+                continue
+        fingerprint_payload = {
+            key: value for key, value in candidate_payload.items() if key != "decision_time"
+        }
+        candidate_payload["fingerprint"] = hashlib.sha256(json.dumps(
+            fingerprint_payload, sort_keys=True, ensure_ascii=False,
+            separators=(",", ":"), default=str,
+        ).encode("utf-8")).hexdigest()
+        candidate = ResearchBundle.model_validate(candidate_payload)
+        response_payload = {
+            "decision_time": now.isoformat(),
+            "account_context": account,
+            "favorites_context": favorites,
+            "candidate": candidate.model_dump(mode="json"),
+            "coverage_gaps": candidate_payload["coverage_gaps"],
+        }
+        response_payload["fingerprint"] = hashlib.sha256(json.dumps(
+            {"account_context": account, "favorites_context": favorites,
+             "candidate_fingerprint": candidate.fingerprint},
+            sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str,
+        ).encode("utf-8")).hexdigest()
+        return CandidateResearchResponse.model_validate(response_payload).model_dump(mode="json")
+
     def _order_snapshot(self, order: dict[str, Any]) -> OrderSnapshot:
         return OrderSnapshot(
             order_id=order["order_id"],
@@ -670,6 +990,49 @@ class SimulatedTradeRepublicService:
             for snapshot in snapshots:
                 snapshot["source"] = self.source
             return snapshots
+
+    def request_cancel_order(self, order_id: str) -> dict[str, Any]:
+        """Cancel only the in-memory simulated order; never reaches a broker."""
+        with self._lock:
+            if not isinstance(order_id, str) or not order_id.strip():
+                raise ValueError("a simulated order id is required")
+            order = self._orders.get(order_id)
+            if order is None or order.get("status") not in _ACTIVE_ORDER_STATES:
+                result = {
+                    "state": "rejected",
+                    "reason": "order_not_cancellable",
+                    "order_id": order_id,
+                    "replacement_allowed": True,
+                }
+                if not self.blind:
+                    result["simulated"] = True
+                return result
+
+            identity = self._identity_by_symbol[order["symbol"]]
+            status_before = order["status"]
+            order["status"] = "canceled"
+            result = {
+                "request_id": self._opaque_id("cancel", self._next_order_number),
+                "order_id": order_id,
+                "instrument_isin": identity.isin,
+                "exchange_id": identity.exchange_id,
+                "side": order["side"],
+                "quantity": float(order["quantity"]),
+                "filled_quantity": float(order["filled_quantity"]),
+                "order_type": order["order_type"],
+                "status_before": status_before,
+                "mode": "live" if self.blind else "paper",
+                "requested_at": self._as_of.isoformat(),
+                "expires_at": None,
+                "status_after": "canceled",
+                "state": "canceled",
+                "reason": None,
+                "policy_hash": None,
+                "replacement_allowed": True,
+            }
+            if not self.blind:
+                result["simulated"] = True
+            return result
 
     def _preview_locked(
         self,

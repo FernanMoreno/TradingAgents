@@ -409,7 +409,7 @@ def _analyze_and_send(graph, ticker, trade_date, config, broker, store, audit, r
 def _gate_and_send(intent: OrderIntent, evidence: EvidenceSummary | None, config: ExecutionConfig,
                    broker: BrokerPort, store: ExecutionStore, audit: AuditLog,
                    approval: ApprovalPolicy | None, notify, now: Callable[[], float],
-                   live_enabled: bool) -> RunOutcome:
+                   live_enabled: bool, live_authorization=None) -> RunOutcome:
     """Gate against a fresh book and send or queue; callers hold ``store.execution_lock()``."""
     # Another worker may have handled the same intent since the first check.
     existing = store.find_by_client_order_id(intent.client_order_id)
@@ -464,14 +464,17 @@ def _gate_and_send(intent: OrderIntent, evidence: EvidenceSummary | None, config
         # Another run moved it meanwhile; never send from a stale read.
         current = store.get_intent(intent.intent_id)
         return RunOutcome(current, current.state if current else None, "already_submitted")
-    return _submit(gated, broker, store, audit, config=config, live_enabled=live_enabled)
+    return _submit(
+        gated, broker, store, audit, config=config, live_enabled=live_enabled,
+        approval=approval, live_authorization=live_authorization,
+    )
 
 
 def submit_prepared_intent(intent: OrderIntent, config: ExecutionConfig, broker: BrokerPort,
                            store: ExecutionStore, audit: AuditLog,
                            approval: ApprovalPolicy | None = None, notify=None,
                            now: Callable[[], float] = time.time,
-                           live_enabled: bool = False) -> RunOutcome:
+                           live_enabled: bool = False, live_authorization=None) -> RunOutcome:
     """Gate an already-built deterministic intent while the caller owns the lock.
 
     This reuses the ordinary final snapshot, audit, approval, and submit path. It
@@ -479,7 +482,7 @@ def submit_prepared_intent(intent: OrderIntent, config: ExecutionConfig, broker:
     """
     configure_timeout(broker, config)
     return _gate_and_send(intent, None, config, broker, store, audit, approval, notify,
-                          now, live_enabled)
+                          now, live_enabled, live_authorization)
 
 
 def _queue(intent: OrderIntent, why: str, approval: ApprovalPolicy, existing: OrderIntent | None,
@@ -508,16 +511,22 @@ def _queue(intent: OrderIntent, why: str, approval: ApprovalPolicy, existing: Or
 
 
 def _submit(intent: OrderIntent, broker: BrokerPort, store: ExecutionStore, audit: AuditLog,
-            config: ExecutionConfig | None = None, *, live_enabled: bool = False) -> RunOutcome:
+            config: ExecutionConfig | None = None, *, live_enabled: bool = False,
+            approval: ApprovalPolicy | None = None, live_authorization=None) -> RunOutcome:
     policy = getattr(config, "protection", None)
     hook = getattr(broker, "confirmation_deadline", None)
     budget = (hook(policy.confirmation_timeout_seconds)
               if policy is not None and policy.enabled and callable(hook) else nullcontext())
     with budget:
-        return _submit_with_budget(intent, broker, store, audit, config, live_enabled=live_enabled)
+        return _submit_with_budget(
+            intent, broker, store, audit, config, live_enabled=live_enabled,
+            approval=approval, live_authorization=live_authorization,
+        )
 
 
-def _submit_with_budget(intent, broker, store, audit, config, *, live_enabled=False):
+def _submit_with_budget(
+    intent, broker, store, audit, config, *, live_enabled=False, approval=None, live_authorization=None
+):
     policy = getattr(config, "protection", None)
     reason = None
     if intent.mode == "live":
@@ -525,7 +534,14 @@ def _submit_with_budget(intent, broker, store, audit, config, *, live_enabled=Fa
             reason = "live_not_enabled"
         elif policy is None or not policy.enabled:
             reason = "protection_policy_required"
-        elif not store.has_manual_approval(intent):
+        elif not store.has_manual_approval(intent) and not (
+            approval is not None
+            and approval.allow_live_auto
+            and approval.mode in {"auto", "rules"}
+            and live_authorization is not None
+            and live_authorization.policy_hash == approval.hash()
+            and live_authorization.evaluation_fingerprint
+        ):
             reason = "post_fill_live_approval_required"
     if (getattr(intent, "entry_protection_mode", None) == "post_fill"
             and (policy is None or not policy.enabled

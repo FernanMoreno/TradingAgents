@@ -76,6 +76,7 @@ class Scenario:
     strategy: dict[str, Any]
     fill_model: dict[str, Any]
     faults: dict[str, Any]
+    decision_context: dict[str, int]
     fingerprint: str
     data_sources: tuple[dict[str, Any], ...]
     research: tuple[ResearchRecord, ...]
@@ -331,7 +332,8 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
     _keys(
         config,
         allowed={"schema_version", "name", "currency", "initial_cash", "initial_positions",
-                 "initial_prices", "instruments", "strategy", "fill_model", "faults", "research"},
+                 "initial_prices", "instruments", "strategy", "fill_model", "faults", "research",
+                 "decision_context"},
         required={"schema_version", "name", "currency", "initial_cash", "instruments",
                   "strategy", "fill_model"},
         where="scenario",
@@ -447,6 +449,29 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
     if len(normalized_stale) != len(set(normalized_stale)):
         raise SimulationError("faults.stale_candle_timestamps cannot contain duplicates")
     faults["stale_candle_timestamps"] = normalized_stale
+    context_raw = _object(config.get("decision_context", {}), "decision_context")
+    _keys(
+        context_raw,
+        allowed={"max_records", "max_serialized_bytes", "stale_after_days"},
+        required=set(),
+        where="decision_context",
+    )
+    decision_context = {
+        "max_records": _integer(context_raw.get("max_records", 12), "decision_context.max_records"),
+        "max_serialized_bytes": _integer(
+            context_raw.get("max_serialized_bytes", 12000), "decision_context.max_serialized_bytes",
+            minimum=256,
+        ),
+        "stale_after_days": _integer(
+            context_raw.get("stale_after_days", 90), "decision_context.stale_after_days", minimum=1
+        ),
+    }
+    if decision_context["max_records"] > 50:
+        raise SimulationError("decision_context.max_records must be <= 50")
+    if decision_context["max_serialized_bytes"] > 65536:
+        raise SimulationError("decision_context.max_serialized_bytes must be <= 65536")
+    if decision_context["stale_after_days"] > 3650:
+        raise SimulationError("decision_context.stale_after_days must be <= 3650")
     research = _read_research(config.get("research"))
 
     root = path.parent.resolve()
@@ -544,6 +569,10 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
                 raise SimulationError(f"invalid data provenance sidecar for {symbol}") from None
             if not isinstance(metadata, dict) or metadata.get("sha256") != candle_hash:
                 raise SimulationError(f"data provenance hash does not match CSV for {symbol}")
+            if "interval" in metadata and (
+                not isinstance(metadata["interval"], str) or not metadata["interval"].strip()
+            ):
+                raise SimulationError(f"invalid interval in data provenance sidecar for {symbol}")
             data_currency = metadata.get("currency")
             if data_currency is not None and data_currency != instrument_currency:
                 raise SimulationError(
@@ -575,6 +604,7 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
         path=path, name=name.strip(), currency=currency, initial_cash=initial_cash,
         initial_positions=initial_positions, initial_prices=initial_prices,
         instruments=instruments, strategy=strategy, fill_model=fill_model, faults=faults,
+        decision_context=decision_context,
         fingerprint=fingerprint, data_sources=tuple(sources), research=research,
     )
 

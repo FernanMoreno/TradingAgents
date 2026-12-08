@@ -57,6 +57,10 @@ tradingagents exec audit show | verify
 tradingagents exec policy show | set mode=rules
 tradingagents exec redteam run [--llm] [--json] [--scenarios DIR]
 tradingagents exec reflect                       # settle past decisions after the close
+tradingagents exec queue cancellations            # pending/uncertain cancellation requests
+tradingagents exec queue cancel-approve <id>       # owner approval and one dispatch
+tradingagents exec queue cancel-reject <id>
+tradingagents exec queue cancel-status <id>        # status refresh only; never resends
 tradingagents traderepublic account
 tradingagents traderepublic watchlists
 tradingagents traderepublic candles DE0007164600 --range 1y
@@ -66,13 +70,23 @@ tradingagents traderepublic order request --isin DE0007164600 --side buy --quant
 tradingagents traderepublic order cancel 550e8400-e29b-41d4-a716-446655440000
 ```
 
-`traderepublic order request` and the MCP tool `tr_request_order` only stage a
-pending intent. Approve its exact intent ID with `tradingagents exec queue
-approve ID`; the daemon takes a fresh snapshot and re-runs risk checks before
-dispatch. The MCP server does not expose direct submit, approval, or
-cancellation tools. CLI cancellation asks for terminal confirmation, audits
-the request before sending it, and checks broker state once; an unknown outcome
-is not retried.
+`traderepublic order request` and the MCP tool `tr_request_order` stage a
+pending intent by default. Automatic live dispatch requires the separate
+`allow_live_auto: true` account policy and every live preflight gate; it still
+uses the normal risk checks. An owner can approve a manual order with its exact
+intent ID through `tradingagents exec queue approve ID`; the daemon takes a
+fresh snapshot and re-runs risk checks before dispatch.
+
+The shared MCP server exposes `tr_request_cancel_order` to stage a cancellation
+of one exact open order. It never approves or dispatches that cancellation.
+Review requests with `tradingagents exec queue cancellations`, then approve one
+with `cancel-approve <request_id>` or reject it with `cancel-reject`. Approval
+dispatches one status-first cancellation. `cancel-status` only reconciles an
+unknown or pending outcome; it never sends another cancel. Replacement orders
+remain blocked until cancellation is confirmed or the broker reports another
+terminal order status. The direct owner CLI `traderepublic order cancel` still
+asks for terminal confirmation and reconciles once; an unknown outcome is not
+retried.
 
 ## Trading MCP
 
@@ -93,8 +107,11 @@ codex mcp add tradingagents-traderepublic -- "$MCP_BIN"
 ```
 
 Its session comes from the same OS keyring or explicitly selected private
-session file as the CLI. The server exposes reads, previews, and
-manual-approval requests; it cannot approve, submit, or cancel orders directly.
+session file as the CLI. The server exposes reads, previews, order requests, and
+exact-order cancellation requests. It cannot approve requests or dispatch live
+cancellation directly. The shared tool contract works with Codex, Claude,
+OpenCode, the CLI, and any other MCP-compatible runtime; model-specific prompts
+only guide how an agent uses those common tools.
 
 The read-only `tr_research_news` and `tr_company_context` tools provide bounded,
 dated news and available filing/profile context. News includes publication date,

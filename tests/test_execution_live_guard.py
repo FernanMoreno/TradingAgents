@@ -7,7 +7,11 @@ from cli.exec_commands import LIVE_PHRASE, exec_app
 from tradingagents.execution.config import ExecutionConfig
 from tradingagents.execution.gate import evaluate
 from tradingagents.execution.intents import build_intent
-from tradingagents.execution.models import BrokerSnapshot
+from tradingagents.execution.live_authorization import (
+    LiveAuthorizationError,
+    require_live_authorization,
+)
+from tradingagents.execution.models import BrokerSnapshot, ProtectionCapabilities
 from tradingagents.execution.store import ExecutionStore
 
 runner = CliRunner()
@@ -124,3 +128,58 @@ def test_cli_evaluation_uses_selected_post_fill_policy(home, monkeypatch):
     result = ec._evaluation_report(_config(go_live=CRITERIA, protection=policy()))
     assert any(c["name"] == "post_fill_readiness_complete" for c in result.criteria)
     assert result.metrics["protection_policy"]["entry_protection_mode"] == "post_fill"
+
+
+def _authorized_live_inputs():
+    from types import SimpleNamespace
+
+    from tests.test_paper_evaluation import CRITERIA, _config
+    from tests.test_post_fill_live_evaluation import policy
+
+    return {
+        "config": _config(allow_live=True, protection=policy(), go_live=CRITERIA),
+        "confirmation": LIVE_PHRASE,
+        "capabilities": ProtectionCapabilities(position_stops=True, first_fill_protected=True),
+        "evaluation_report": SimpleNamespace(passed=True, fingerprint="paper-report"),
+        "mode": "live",
+        "kill_switch_active": False,
+    }
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"mode": "paper"}, "not_live_mode"),
+    ({"confirmation": "yes"}, "confirmation_required"),
+    ({"kill_switch_active": True}, "kill_switch_active"),
+])
+def test_reusable_live_authorization_rejects_missing_confirmation_or_active_kill(change, reason):
+    values = _authorized_live_inputs()
+    values.update(change)
+
+    with pytest.raises(LiveAuthorizationError) as raised:
+        require_live_authorization(**values)
+
+    assert raised.value.code == reason
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"config": _authorized_live_inputs()["config"].model_copy(update={"allow_live": False})}, "live_disabled"),
+    ({"config": _authorized_live_inputs()["config"].model_copy(update={"protection": None})}, "protection_policy_required"),
+    ({"config": _authorized_live_inputs()["config"].model_copy(update={"go_live": None})}, "go_live_criteria_required"),
+    ({"capabilities": ProtectionCapabilities()}, "protection_capability_unsupported"),
+    ({"evaluation_report": None}, "evaluation_unavailable"),
+    ({"evaluation_report": type("Report", (), {"passed": False, "fingerprint": "bad"})()}, "evaluation_failed"),
+])
+def test_reusable_live_authorization_fails_closed_when_readiness_is_missing(change, reason):
+    values = _authorized_live_inputs()
+    values.update(change)
+
+    with pytest.raises(LiveAuthorizationError) as raised:
+        require_live_authorization(**values)
+
+    assert raised.value.code == reason
+
+
+def test_reusable_live_authorization_accepts_complete_proven_preflight():
+    receipt = require_live_authorization(**_authorized_live_inputs())
+    assert receipt.evaluation_fingerprint == "paper-report"
+    assert receipt.protection_mode == "post_fill"

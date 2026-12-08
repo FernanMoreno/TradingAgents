@@ -24,6 +24,7 @@ from tradingagents.execution.audit_integrity import _GENESIS, _digest, verify_ch
 from tradingagents.execution.models import (
     TERMINAL_ORDER_STATUSES,
     BrokerOrder,
+    CancellationRequest,
     IntentState,
     OrderIntent,
 )
@@ -205,6 +206,48 @@ CREATE TABLE IF NOT EXISTS approvals (
     -- One decision per queuing: re-queuing issues a new nonce.
     UNIQUE (intent_id, nonce)
 );
+CREATE TABLE IF NOT EXISTS cancellation_requests (
+    request_id TEXT PRIMARY KEY,
+    account_key TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    instrument_isin TEXT NOT NULL,
+    state TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS cancellation_one_active_order_idx
+    ON cancellation_requests(account_key, mode, order_id)
+    WHERE state IN ('pending_approval', 'approved', 'cancel_pending', 'unknown');
+CREATE UNIQUE INDEX IF NOT EXISTS cancellation_one_active_order_v2_idx
+    ON cancellation_requests(account_key, mode, order_id)
+    WHERE state IN ('pending_approval', 'approved', 'denied', 'cancel_pending', 'unknown');
+CREATE UNIQUE INDEX IF NOT EXISTS cancellation_one_active_order_v3_idx
+    ON cancellation_requests(account_key, mode, order_id)
+    WHERE state IN ('pending_approval', 'approved', 'denied', 'approval_expired', 'cancel_pending', 'unknown');
+CREATE TABLE IF NOT EXISTS cancellation_approvals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    at REAL NOT NULL,
+    UNIQUE(request_id, nonce)
+);
+CREATE TABLE IF NOT EXISTS decision_journal_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    decision_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    observed_at REAL NOT NULL,
+    payload_json TEXT NOT NULL,
+    UNIQUE (scope_type, scope_id, mode, event_id)
+);
+CREATE INDEX IF NOT EXISTS decision_journal_scope_idx
+    ON decision_journal_events(scope_type, scope_id, mode, observed_at, seq);
 CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     at REAL NOT NULL,
@@ -244,6 +287,18 @@ def _legacy_execution_date(boundary, client_order_id: str, now: float) -> str | 
         return datetime.fromtimestamp(at, timezone.utc).date().isoformat()
     except (ValueError, OverflowError, OSError):
         return None
+
+
+def _journal_time(value: str) -> float:
+    if not isinstance(value, str):
+        raise ValueError("decision journal time must be an ISO timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError("decision journal time must be an ISO timestamp") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).timestamp()
 
 
 class KillSwitchStatus(BaseModel):
@@ -300,6 +355,126 @@ class ExecutionStore:
             raise
         finally:
             conn.close()
+
+    @staticmethod
+    def _decision_scope(scope_type: str, scope_id: str, mode: str) -> tuple[str, str, str]:
+        if scope_type not in {"account", "run"}:
+            raise ValueError("decision journal scope_type must be account or run")
+        if mode not in {"live", "paper", "blind"}:
+            raise ValueError("decision journal mode is invalid")
+        if not isinstance(scope_id, str) or not scope_id.strip() or len(scope_id) > 160:
+            raise ValueError("decision journal scope_id is invalid")
+        return scope_type, scope_id.strip(), mode
+
+    def append_decision_record(self, scope_type: str, scope_id: str, mode: str,
+                               record: dict) -> bool:
+        """Append one immutable decision record; identical replays are idempotent."""
+        scope_type, scope_id, mode = self._decision_scope(scope_type, scope_id, mode)
+        if not isinstance(record, dict) or not isinstance(record.get("decision_id"), str):
+            raise ValueError("decision journal record needs a decision_id")
+        forbidden = {"article_body", "body", "session_token", "credentials", "raw_response", "conversation"}
+
+        def contains_forbidden(value):
+            if isinstance(value, dict):
+                return any(
+                    str(key).strip().lower().replace("-", "_") in forbidden
+                    or contains_forbidden(item)
+                    for key, item in value.items()
+                )
+            if isinstance(value, list):
+                return any(contains_forbidden(item) for item in value)
+            return False
+
+        if contains_forbidden(record):
+            raise ValueError("decision journal record contains forbidden content")
+        decision_id = record["decision_id"].strip()
+        if not decision_id or len(decision_id) > 80:
+            raise ValueError("decision journal decision_id is invalid")
+        decision_at = _journal_time(record.get("as_of"))
+        observed_at = _journal_time(record.get("created_at"))
+        if decision_at > observed_at:
+            raise ValueError("decision journal decision time cannot be after its creation time")
+        event_id = f"decision:{decision_id}"
+        payload_json = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if len(payload_json.encode("utf-8")) > 16000:
+            raise ValueError("decision journal record exceeds the storage size limit")
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT payload_json FROM decision_journal_events WHERE scope_type=? AND scope_id=? "
+                "AND mode=? AND event_id=?",
+                (scope_type, scope_id, mode, event_id),
+            ).fetchone()
+            if existing is not None:
+                if existing["payload_json"] != payload_json:
+                    raise ValueError("decision_id already exists with different content")
+                return False
+            conn.execute(
+                "INSERT INTO decision_journal_events "
+                "(scope_type,scope_id,mode,decision_id,event_id,event_type,observed_at,payload_json) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (scope_type, scope_id, mode, decision_id, event_id, "decision", observed_at, payload_json),
+            )
+        return True
+
+    def append_decision_outcome(self, scope_type: str, scope_id: str, mode: str,
+                                decision_id: str, outcome: str, observed_at: str) -> bool:
+        """Append an outcome observation without rewriting the decision event."""
+        scope_type, scope_id, mode = self._decision_scope(scope_type, scope_id, mode)
+        allowed = {"pending", "filled", "partially_filled", "expired", "canceled", "rejected", "unknown"}
+        if outcome not in allowed or not isinstance(decision_id, str) or not decision_id.strip():
+            raise ValueError("decision journal outcome is invalid")
+        observed = _journal_time(observed_at)
+        canonical_time = datetime.fromtimestamp(observed, timezone.utc).isoformat().replace("+00:00", "Z")
+        event_id = f"outcome:{decision_id.strip()}:{canonical_time}"
+        payload_json = json.dumps({"outcome": outcome}, sort_keys=True, separators=(",", ":"))
+        with self.connect() as conn:
+            exists = conn.execute(
+                "SELECT payload_json FROM decision_journal_events WHERE scope_type=? AND scope_id=? AND mode=? "
+                "AND decision_id=? AND event_type='decision'",
+                (scope_type, scope_id, mode, decision_id.strip()),
+            ).fetchone()
+            if exists is None:
+                raise ValueError("decision journal outcome has no decision record")
+            decision = json.loads(exists["payload_json"])
+            if observed < _journal_time(decision.get("as_of")):
+                raise ValueError("decision journal outcome cannot be observed before its decision")
+            prior = conn.execute(
+                "SELECT payload_json FROM decision_journal_events WHERE scope_type=? AND scope_id=? "
+                "AND mode=? AND event_id=?",
+                (scope_type, scope_id, mode, event_id),
+            ).fetchone()
+            if prior is not None:
+                if prior["payload_json"] != payload_json:
+                    raise ValueError("decision journal outcome event conflicts with an existing event")
+                return False
+            conn.execute(
+                "INSERT INTO decision_journal_events "
+                "(scope_type,scope_id,mode,decision_id,event_id,event_type,observed_at,payload_json) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (scope_type, scope_id, mode, decision_id.strip(), event_id, "outcome", observed, payload_json),
+            )
+        return True
+
+    def list_decision_records(self, scope_type: str, scope_id: str, mode: str,
+                              *, as_of: str) -> list[dict]:
+        """Materialize immutable decisions plus only outcomes observed by ``as_of``."""
+        scope_type, scope_id, mode = self._decision_scope(scope_type, scope_id, mode)
+        cutoff = _journal_time(as_of)
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM decision_journal_events WHERE scope_type=? AND scope_id=? AND mode=? "
+                "AND observed_at<=? ORDER BY observed_at,seq",
+                (scope_type, scope_id, mode, cutoff),
+            ).fetchall()
+        records: dict[str, dict] = {}
+        for row in rows:
+            if row["event_type"] == "decision":
+                record = json.loads(row["payload_json"])
+                if _journal_time(record.get("as_of")) <= cutoff:
+                    records[row["decision_id"]] = record
+            elif row["event_type"] == "outcome" and row["decision_id"] in records:
+                records[row["decision_id"]]["outcome"] = json.loads(row["payload_json"])["outcome"]
+        return sorted(records.values(), key=lambda item: (item["as_of"], item["decision_id"]), reverse=True)
 
     _EXIT_IMMUTABLE = (
         'exit_id', 'account_key', 'mode', 'intent_id', 'client_order_id', 'run_id',
@@ -964,6 +1139,157 @@ class ExecutionStore:
             if cur.rowcount != 1:
                 raise sqlite3.IntegrityError("pending intent changed during decision")
         return True, decision + "d" if decision == "approve" else "rejected"
+
+    @staticmethod
+    def _cancellation_row(row) -> dict:
+        return CancellationRequest.model_validate_json(row["body"]).model_dump(mode="json")
+
+    def create_cancellation_request(self, request: CancellationRequest | dict) -> dict:
+        """Append one scoped cancellation request, idempotent while active."""
+        validated = request if isinstance(request, CancellationRequest) else CancellationRequest.model_validate(request)
+        body = validated.model_dump_json()
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT request_id, body FROM cancellation_requests WHERE account_key=? AND mode=? AND order_id=? "
+                "AND state IN ('pending_approval', 'approved', 'denied', 'approval_expired', 'cancel_pending', 'unknown')",
+                (validated.account_key, validated.mode, validated.order_id),
+            ).fetchone()
+            if existing is not None:
+                previous = CancellationRequest.model_validate_json(existing["body"])
+                if previous.state not in {"denied", "approval_expired"}:
+                    return previous.model_dump(mode="json")
+                superseded = previous.model_copy(update={
+                    "state": "superseded", "reason": "fresh_owner_approval_requested",
+                })
+                conn.execute(
+                    "UPDATE cancellation_requests SET state='superseded', body=? WHERE request_id=?",
+                    (superseded.model_dump_json(), existing["request_id"]),
+                )
+            try:
+                conn.execute(
+                    "INSERT INTO cancellation_requests "
+                    "(request_id, account_key, mode, order_id, instrument_isin, state, body) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (validated.request_id, validated.account_key, validated.mode, validated.order_id,
+                     validated.instrument_isin, validated.state, body),
+                )
+            except sqlite3.IntegrityError:
+                existing = conn.execute(
+                    "SELECT body FROM cancellation_requests WHERE account_key=? AND mode=? AND order_id=? "
+                    "AND state IN ('pending_approval', 'approved', 'denied', 'approval_expired', 'cancel_pending', 'unknown')",
+                    (validated.account_key, validated.mode, validated.order_id),
+                ).fetchone()
+                if existing is None:
+                    raise
+                return CancellationRequest.model_validate_json(existing["body"]).model_dump(mode="json")
+        return validated.model_dump(mode="json")
+
+    def get_cancellation_request(self, request_id: str) -> dict | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT body FROM cancellation_requests WHERE request_id=?", (request_id,),
+            ).fetchone()
+        return self._cancellation_row(row) if row is not None else None
+
+    def list_pending_cancellation_requests(self) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT body FROM cancellation_requests WHERE state='pending_approval' ORDER BY rowid"
+            ).fetchall()
+        return [self._cancellation_row(row) for row in rows]
+
+    def list_active_cancellation_requests(self) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT body FROM cancellation_requests WHERE state IN "
+                "('pending_approval', 'approved', 'denied', 'approval_expired', 'cancel_pending', 'unknown') "
+                "ORDER BY rowid"
+            ).fetchall()
+        return [self._cancellation_row(row) for row in rows]
+
+    def active_cancellation_for_instrument(
+        self, instrument_isin: str, account_key: str, mode: str,
+    ) -> dict | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT body FROM cancellation_requests WHERE instrument_isin=? AND account_key=? AND mode=? "
+                "AND state IN ('pending_approval', 'approved', 'denied', 'approval_expired', 'cancel_pending', 'unknown') "
+                "ORDER BY rowid DESC LIMIT 1",
+                (instrument_isin.upper(), account_key, mode),
+            ).fetchone()
+        return self._cancellation_row(row) if row is not None else None
+
+    def decide_cancellation_request(
+        self, request_id: str, decision: str, *, actor: str, channel: str = "cli",
+        nonce: str | None = None, now: float | None = None,
+    ) -> tuple[bool, str]:
+        """Approve/reject one pending cancellation exactly once and by its nonce."""
+        if decision not in {"approve", "reject"}:
+            return False, "bad_decision"
+        if not isinstance(actor, str) or not actor.strip() or actor == "system":
+            return False, "invalid_actor"
+        instant = time.time() if now is None else now
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT state, body FROM cancellation_requests WHERE request_id=?", (request_id,),
+            ).fetchone()
+            if row is None:
+                return False, "unknown_request"
+            if row["state"] != "pending_approval":
+                return False, "not_pending"
+            request = CancellationRequest.model_validate_json(row["body"])
+            if nonce is not None and nonce != request.nonce:
+                return False, "bad_nonce"
+            if instant > request.expires_at.timestamp():
+                expired = request.model_copy(update={"state": "approval_expired", "reason": "approval_expired"})
+                conn.execute(
+                    "UPDATE cancellation_requests SET state='approval_expired', body=? WHERE request_id=? "
+                    "AND state='pending_approval'",
+                    (expired.model_dump_json(), request_id),
+                )
+                return False, "expired"
+            try:
+                conn.execute(
+                    "INSERT INTO cancellation_approvals "
+                    "(request_id, nonce, decision, channel, actor, at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (request_id, request.nonce, decision, channel, actor.strip(), instant),
+                )
+            except sqlite3.IntegrityError:
+                return False, "already_decided"
+            state = "approved" if decision == "approve" else "denied"
+            updated = request.model_copy(update={"state": state})
+            conn.execute(
+                "UPDATE cancellation_requests SET state=?, body=? WHERE request_id=? "
+                "AND state='pending_approval'",
+                (state, updated.model_dump_json(), request_id),
+            )
+        return True, "approved" if decision == "approve" else "rejected"
+
+    def transition_cancellation_request(
+        self, request_id: str, expected: set[str], state: str, *,
+        status_after: str | None = None, reason: str | None = None,
+    ) -> bool:
+        allowed = {"approved", "denied", "approval_expired", "superseded", "cancel_pending", "canceled", "filled", "unknown", "rejected", "expired"}
+        if state not in allowed or not expected or not expected <= allowed | {"pending_approval"}:
+            raise ValueError("cancellation request transition is invalid")
+        placeholders = ",".join("?" for _ in expected)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT state, body FROM cancellation_requests WHERE request_id=?", (request_id,),
+            ).fetchone()
+            if row is None or row["state"] not in expected:
+                return False
+            request = CancellationRequest.model_validate_json(row["body"]).model_copy(update={
+                "state": state,
+                "status_after": status_after,
+                "reason": reason,
+            })
+            cursor = conn.execute(
+                f"UPDATE cancellation_requests SET state=?, body=? WHERE request_id=? "
+                f"AND state IN ({placeholders})",
+                (state, request.model_dump_json(), request_id, *sorted(expected)),
+            )
+            return cursor.rowcount == 1
 
     def reopen(self, intent: OrderIntent, expected: IntentState) -> bool:
         """Put a rejected or failed intent back to PROPOSED with its re-gated body."""

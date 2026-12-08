@@ -32,6 +32,8 @@ class ApprovalPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["manual", "auto", "rules"] = "manual"
+    # A separate account-policy switch. `mode=auto` alone can never dispatch live orders.
+    allow_live_auto: bool = False
     max_auto_notional: float = Field(default=1000.0, ge=0)
     max_auto_pct: float = Field(default=5.0, ge=0, le=100)
     require_on_weak_evidence: bool = True
@@ -46,12 +48,28 @@ class ApprovalPolicy(BaseModel):
 
 def needs_approval(intent: OrderIntent, evidence_strength: str | None, policy: ApprovalPolicy,
                    limits: HardLimits) -> tuple[bool, str]:
-    """(approval required, reason). Live orders always wait for a human."""
+    """(approval required, reason), with separate opt-in and hard bounds for live auto."""
     if intent.mode == "live":
-        return True, "live_account"
+        if not policy.allow_live_auto:
+            return True, "live_account"
+        if policy.mode == "manual":
+            return True, "manual_mode"
     if policy.mode == "manual":
         return True, "manual_mode"
     if policy.mode == "auto":
+        if intent.mode == "live":
+            # Live automatic orders always use the policy's explicit notional,
+            # portfolio-share, evidence, and consensus bounds.
+            notional = intent.qty * intent.limit_price
+            if notional > policy.max_auto_notional:
+                return True, "above_notional"
+            if notional / limits.allocated_capital * 100 > policy.max_auto_pct:
+                return True, "above_pct"
+            if (policy.require_on_weak_evidence and intent.side == OrderSide.BUY
+                    and evidence_strength != "strong"):
+                return True, "weak_evidence"
+            if intent.vote_agreement is not None and intent.vote_agreement < policy.min_auto_agreement:
+                return True, "weak_consensus"
         return False, "auto_mode"
     notional = intent.qty * intent.limit_price
     if notional > policy.max_auto_notional:

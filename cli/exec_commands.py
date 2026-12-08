@@ -5,6 +5,7 @@ Exit codes: 0 ok, 2 bad arguments, 3 execution disabled (config, mode, kill swit
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import threading
@@ -21,6 +22,13 @@ from cli.supervisor_commands import supervisor_app
 from tradingagents.execution.approval import ApprovalPolicy, PolicyStore
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.config import ExecutionDisabled, load_execution_config
+from tradingagents.execution.live_authorization import (
+    LIVE_CONFIRMATION_PHRASE,
+    LiveAuthorizationError,
+    build_live_evaluation_report,
+    market_price_series,
+    require_live_authorization,
+)
 from tradingagents.execution.models import IntentState
 from tradingagents.execution.store import ExecutionStore
 
@@ -43,7 +51,7 @@ exec_app.add_typer(redteam_app, name="redteam")
 exec_app.add_typer(supervisor_app, name="supervisor")
 
 DISABLED = 3
-LIVE_PHRASE = "I accept real-money trading"
+LIVE_PHRASE = LIVE_CONFIRMATION_PHRASE
 
 
 def _home() -> Path:
@@ -64,52 +72,39 @@ def _live_mode(config) -> bool:
     mode = (os.environ.get("TRADINGAGENTS_EXEC_MODE") or "paper").strip().lower()
     if mode == "paper":
         return False
-    if mode != "live":
-        console.print(f"[red]Unknown TRADINGAGENTS_EXEC_MODE {mode!r}; use paper or live.[/red]")
-        raise typer.Exit(code=DISABLED)
-    if not config.allow_live:
-        console.print("[red]Live mode refused: set allow_live: true in execution.yaml.[/red]")
-        raise typer.Exit(code=DISABLED)
-    if os.environ.get("TRADINGAGENTS_LIVE_CONFIRM", "").strip() != LIVE_PHRASE:
-        console.print(
-            f'[red]Live mode refused: set TRADINGAGENTS_LIVE_CONFIRM to "{LIVE_PHRASE}".[/red]'
-        )
-        raise typer.Exit(code=DISABLED)
-    if config.protection is None or not config.protection.enabled:
-        console.print("[red]Live mode refused: protection_policy_required.[/red]")
-        raise typer.Exit(code=DISABLED)
     from tradingagents.execution.broker.traderepublic.broker import TradeRepublicBroker
 
-    capabilities = TradeRepublicBroker.capabilities()
-    supported = (
-        capabilities.position_stops
-        if config.protection.entry_protection_mode == "post_fill"
-        else capabilities.first_fill_protected
-    )
-    if not supported:
-        console.print("[red]Live mode refused: protection_capability_unsupported.[/red]")
-        raise typer.Exit(code=DISABLED)
-    if config.go_live is None:
-        console.print(
-            "[red]Live mode refused: add a go_live section (thresholds) to execution.yaml.[/red]"
-        )
-        raise typer.Exit(code=DISABLED)
     try:
-        report = _evaluation_report(config)
-    except ExecutionDisabled as exc:
-        console.print(f"[red]Live mode refused:[/red] {exc}")
+        receipt = require_live_authorization(
+            config,
+            mode=mode,
+            confirmation=os.environ.get("TRADINGAGENTS_LIVE_CONFIRM", "").strip(),
+            capabilities=lambda: TradeRepublicBroker().capabilities(),
+            evaluation_report=lambda: _evaluation_report(config),
+            kill_switch_active=lambda: _store().kill_switch().active,
+        )
+    except LiveAuthorizationError as exc:
+        messages = {
+            "not_live_mode": f"Unknown TRADINGAGENTS_EXEC_MODE {mode!r}; use paper or live.",
+            "live_disabled": "set allow_live: true in execution.yaml.",
+            "confirmation_required": f'set TRADINGAGENTS_LIVE_CONFIRM to "{LIVE_PHRASE}".',
+            "kill_switch_active": "the kill switch is active.",
+            "protection_policy_required": "protection_policy_required.",
+            "go_live_criteria_required": "add a go_live section (thresholds) to execution.yaml.",
+            "protection_capability_unsupported": "protection_capability_unsupported.",
+            "evaluation_failed": "the paper evaluation does not pass.",
+            "evaluation_unavailable": "the paper evaluation is unavailable or its audit chain is invalid.",
+        }
+        message = messages.get(exc.code, exc.code)
+        if exc.details:
+            message = f"{message}: {exc.details}"
+        console.print(f"[red]Live mode refused: {message}[/red]")
         raise typer.Exit(code=DISABLED) from None
-    if not report.passed:
-        failed = ", ".join(
-            f"{c['name']} ({c['value']} vs {c['threshold']})"
-            for c in report.criteria
-            if not c["ok"]
-        )
-        console.print(
-            f"[red]Live mode refused: the paper evaluation does not pass: {failed}.[/red]"
-        )
-        raise typer.Exit(code=DISABLED)
-    AuditLog(_store()).append("live_gate", {"fingerprint": report.fingerprint})
+    AuditLog(_store()).append("live_gate", {
+        "fingerprint": receipt.evaluation_fingerprint,
+        "protection_mode": receipt.protection_mode,
+        "checked_at": receipt.checked_at,
+    })
     console.print(
         "[bold white on red] LIVE TRADING: REAL MONEY. Every order needs human approval. [/]"
     )
@@ -135,34 +130,13 @@ def _maintenance_live_mode(config) -> bool:
 
 
 def _price_series(symbol: str):
-    """Daily closes for the evaluation, or None when the symbol has no usable prices."""
-    from tradingagents.dataflows.stockstats_utils import load_ohlcv
-    from tradingagents.dataflows.utils import get_current_date
-
-    try:
-        data = load_ohlcv(symbol, get_current_date())
-    except Exception:  # an unavailable symbol is excluded from the rates, not fatal
-        return None
-    return data.set_index("Date")["Close"].astype(float)
+    """Compatibility wrapper around the shared market-price source."""
+    return market_price_series(symbol)
 
 
 def _evaluation_report(config):
-    from tradingagents.execution.evaluation import build_report
-
     store = _store()
-    audit = AuditLog(store)
-    valid, bad_seq = audit.verify()
-    if not valid:
-        raise ExecutionDisabled(f"audit chain is invalid at sequence {bad_seq}")
-    return build_report(
-        audit.events(),
-        store.all_intents(),
-        config.limits,
-        _price_series,
-        config.go_live,
-        require_protection=(config.protection is not None and config.protection.enabled),
-        protection_policy=config.protection,
-    )
+    return build_live_evaluation_report(config, store, _price_series)
 
 
 def _broker(live: bool = False):
@@ -281,6 +255,67 @@ def queue_approve(intent_id: str):
 @queue_app.command("reject")
 def queue_reject(intent_id: str):
     _decide(intent_id, "reject")
+
+
+@queue_app.command("cancellations")
+def queue_cancellations():
+    """List exact Trade Republic cancellations waiting for owner approval."""
+    from tradingagents.execution.broker.traderepublic.service import TradeRepublicService
+
+    service = TradeRepublicService()
+    pending = [
+        service.public_cancellation_request(item)
+        for item in _store().list_active_cancellation_requests()
+    ]
+    console.print(json.dumps(pending, ensure_ascii=False, sort_keys=True, indent=2), markup=False)
+
+
+def _decide_cancellation(request_id: str, decision: str) -> None:
+    from tradingagents.execution.broker.traderepublic.service import TradeRepublicService
+
+    store = _store()
+    actor = os.environ.get("USER") or "operator"
+    ok, reason = store.decide_cancellation_request(
+        request_id, decision, channel="cli", actor=actor,
+    )
+    if not ok:
+        console.print(f"[red]Not applied:[/red] {reason}")
+        raise typer.Exit(code=1)
+    AuditLog(store).append("cancellation_approval", {
+        "decision": decision, "channel": "cli", "actor": actor,
+    }, intent_id=request_id)
+    if decision == "approve":
+        result = TradeRepublicService(store=store, audit=AuditLog(store)).dispatch_cancel_request(
+            request_id
+        )
+        console.print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2), markup=False)
+    else:
+        console.print(f"{request_id}: rejected; the broker order was not canceled.")
+
+
+@queue_app.command("cancel-approve")
+def queue_cancel_approve(request_id: str):
+    """Approve and dispatch one staged cancellation after a status recheck."""
+    _decide_cancellation(request_id, "approve")
+
+
+@queue_app.command("cancel-reject")
+def queue_cancel_reject(request_id: str):
+    """Reject one staged cancellation without contacting the broker."""
+    _decide_cancellation(request_id, "reject")
+
+
+@queue_app.command("cancel-status")
+def queue_cancel_status(request_id: str):
+    """Reconcile a cancellation's broker state without sending another cancel."""
+    from tradingagents.execution.broker.traderepublic.service import TradeRepublicService
+
+    try:
+        result = TradeRepublicService(store=_store()).reconcile_cancel_request(request_id)
+    except Exception as exc:
+        console.print(f"Cancellation status unavailable ({type(exc).__name__}).", markup=False)
+        raise typer.Exit(code=1) from None
+    console.print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2), markup=False)
 
 
 @kill_app.command("on")

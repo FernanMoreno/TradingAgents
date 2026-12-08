@@ -44,6 +44,9 @@ class StubService:
     def request_order(self, **kwargs):
         return {"state": "pending_approval", "intent_id": "intent-test"}
 
+    def request_cancel_order(self, order_id):
+        return {"state": "pending_approval", "request_id": "cancel-test", "order_id": order_id}
+
 
 def _scenario(tmp_path: Path, *, cash=1000, positions=None):
     (tmp_path / "candles.csv").write_text(
@@ -254,6 +257,36 @@ def test_time_stepped_order_is_staged_without_same_candle_fill(tmp_path):
     assert service.orders(include_terminated=True)[0]["filled_quantity"] == "0"
 
 
+def test_simulated_cancel_preserves_partial_fill_and_only_changes_local_order(tmp_path):
+    scenario = _scenario(tmp_path)
+    config = json.loads(scenario.read_text(encoding="utf-8"))
+    config["fill_model"]["max_participation_pct"] = 0.01
+    scenario.write_text(json.dumps(config), encoding="utf-8")
+    service = SimulatedTradeRepublicService(
+        scenario, blind=True, defer_fills=False,
+    )
+    submitted = service.request_order(
+        isin=_ISIN, exchange_id="LSX", side="buy", quantity=15, order_type="market",
+    )
+    before = service.account_snapshot()
+
+    order_id = service.orders(include_terminated=True)[0]["order_id"]
+    result = service.request_cancel_order(order_id)
+
+    assert submitted["state"] == "partially_filled"
+    assert result["state"] == "canceled"
+    assert result["filled_quantity"] == 10
+    assert result["mode"] == "live"
+    assert result["status_after"] == "canceled"
+    assert "requested_at" in result and "expires_at" in result
+    assert result["replacement_allowed"] is True
+    assert service.orders(include_terminated=True)[0]["status"] == "canceled"
+    assert service.account_snapshot()["positions"] == before["positions"]
+    assert service.account_snapshot()["total_cash"] == before["total_cash"]
+    assert "simulation" not in json.dumps(result).lower()
+    assert "sim-" not in json.dumps(result).lower()
+
+
 def test_market_order_updates_only_the_simulated_account_and_order_list(tmp_path):
     service = SimulatedTradeRepublicService(_scenario(tmp_path))
     preview = service.preview_order(
@@ -411,10 +444,13 @@ def test_new_service_process_resets_from_the_original_scenario(tmp_path):
     assert second.orders(include_terminated=True) == []
 
 
-def test_fastmcp_exposes_same_tools_and_runs_all_twelve_without_network(tmp_path, monkeypatch):
+def test_fastmcp_exposes_same_tools_and_runs_all_tools_without_network(tmp_path, monkeypatch):
     scenario = _scenario(tmp_path)
     live = create_server(StubService())
-    simulated = create_simulation_server(scenario)
+    simulated = create_simulation_server(
+        scenario, decision_journal_path=tmp_path / "decision-journal.json"
+    )
+    blind = create_simulation_server(scenario, blind=True)
 
     def deny_network(*_args, **_kwargs):
         raise AssertionError("simulation MCP must not open a network connection")
@@ -430,6 +466,7 @@ def test_fastmcp_exposes_same_tools_and_runs_all_twelve_without_network(tmp_path
 
         live_tools = {item.name: item for item in await live.list_tools()}
         simulated_tools = {item.name: item for item in await simulated.list_tools()}
+        blind_tools = {item.name: item for item in await blind.list_tools()}
         assert (
             set(live_tools)
             == set(simulated_tools)
@@ -443,13 +480,25 @@ def test_fastmcp_exposes_same_tools_and_runs_all_twelve_without_network(tmp_path
                 "tr_analyze",
                 "tr_research_news",
                 "tr_company_context",
+                "tr_research_bundle",
                 "tr_orders",
                 "tr_preview_order",
                 "tr_request_order",
+                "tr_request_cancel_order",
+                "tr_decision_context",
+                "tr_record_decision",
             }
         )
         for name in live_tools:
             assert live_tools[name].inputSchema == simulated_tools[name].inputSchema
+            assert live_tools[name].inputSchema == blind_tools[name].inputSchema
+        assert blind_tools["tr_request_order"].description == live_tools["tr_request_order"].description
+        assert blind_tools["tr_request_order"].annotations.destructiveHint is True
+        assert blind_tools["tr_request_order"].annotations.openWorldHint is True
+        assert "simulation" not in blind_tools["tr_request_order"].description.lower()
+        assert "allow_live_auto" in live_tools["tr_request_order"].description
+        assert "local in-memory account" in simulated_tools["tr_request_order"].description
+        assert simulated_tools["tr_request_order"].annotations.destructiveHint is False
         assert "simulation" in simulated_tools["tr_request_order"].description.lower()
         assert simulated_tools["tr_request_order"].annotations.openWorldHint is False
 
@@ -474,7 +523,35 @@ def test_fastmcp_exposes_same_tools_and_runs_all_twelve_without_network(tmp_path
                 {"query": "demo", "start_date": "2026-01-01", "end_date": "2026-01-09"},
             ),
             ("tr_company_context", {"isin": _ISIN, "exchange_id": "LSX"}),
+            (
+                "tr_research_bundle",
+                {
+                    "isin": _ISIN,
+                    "exchange_id": "LSX",
+                    "range_": "1y",
+                    "indicators": ["close_10_ema"],
+                    "news_query": "demo",
+                    "news_start_date": "2026-01-01",
+                    "news_end_date": "2026-01-09",
+                },
+            ),
             ("tr_orders", {"include_terminated": False}),
+            ("tr_decision_context", {"candidate_isins": [_ISIN]}),
+            (
+                "tr_record_decision",
+                {
+                    "record": {
+                        "decision_id": "decision-test",
+                        "instruments": [{"isin": _ISIN, "exchange_id": "LSX"}],
+                        "action": "hold",
+                        "thesis_summary": "Hold until the cited evidence or invalidation changes.",
+                        "invalidation_conditions": [],
+                        "evidence_refs": [],
+                        "order_refs": [],
+                        "outcome": "not_applicable",
+                    }
+                },
+            ),
             (
                 "tr_preview_order",
                 {
@@ -500,6 +577,9 @@ def test_fastmcp_exposes_same_tools_and_runs_all_twelve_without_network(tmp_path
         assert results["tr_analyze"]["source"] == "simulation"
         assert results["tr_research_news"]["provider"] == "scenario_fixtures"
         assert results["tr_company_context"]["profile"]["status"] == "withheld_current_only"
+        assert results["tr_research_bundle"]["candidate"]["instrument"]["isin"] == _ISIN
+        assert len(results["tr_research_bundle"]["fingerprint"]) == 64
+        assert "account_key" not in results["tr_research_bundle"]["account_context"]
         assert results["tr_preview_order"]["simulated"] is True
 
         order = await call(
@@ -513,8 +593,14 @@ def test_fastmcp_exposes_same_tools_and_runs_all_twelve_without_network(tmp_path
             },
         )
         assert "filled" in str(order)
-        assert {name for name, _arguments in calls} | {"tr_request_order"} == set(simulated_tools)
+        order_id = (await call("tr_orders", {"include_terminated": True}))["result"][0]["order_id"]
+        cancellation = await call("tr_request_cancel_order", {"order_id": order_id})
+        assert cancellation["state"] == "rejected"
+        assert {name for name, _arguments in calls} | {
+            "tr_request_order", "tr_request_cancel_order"
+        } == set(simulated_tools)
         results["tr_request_order"] = order
+        results["tr_request_cancel_order"] = cancellation
         results["post_order_snapshot"] = await call("tr_account_snapshot", {})
         results["post_order_list"] = await call("tr_orders", {"include_terminated": True})
         assert results["post_order_list"]["result"][0]["source"] == "simulation"
@@ -539,6 +625,7 @@ def test_simulation_server_does_not_instantiate_the_live_service(tmp_path, monke
             return {tool.name for tool in await current_server.list_tools()}
 
         assert "tr_request_order" in asyncio.run(listed_tool_names(server))
+        assert "tr_request_cancel_order" in asyncio.run(listed_tool_names(server))
 
 
 def test_scenario_rejects_partial_or_duplicate_tr_identity_metadata(tmp_path):
@@ -582,6 +669,7 @@ def test_blind_agent_sees_normal_trade_republic_contract_and_data(tmp_path):
             assert live_tools[name].description == blind_tools[name].description
             assert live_tools[name].annotations == blind_tools[name].annotations
         assert "simulation" not in blind_tools["tr_request_order"].description.lower()
+        assert "simulation" not in blind_tools["tr_request_cancel_order"].description.lower()
         assert blind_tools["tr_request_order"].annotations.openWorldHint is True
 
         async def call(name, arguments):
@@ -627,10 +715,12 @@ def test_blind_agent_sees_normal_trade_republic_contract_and_data(tmp_path):
                 "order_type": "market",
             },
         )
+        order_id = (await call("tr_orders", {"include_terminated": True}))["result"][0]["order_id"]
+        cancellation = await call("tr_request_cancel_order", {"order_id": order_id})
         orders = await call("tr_orders", {"include_terminated": True})
         return (
             account, watchlists, search, quote, identity, candles, analysis,
-            open_orders, preview, order, orders,
+            open_orders, preview, order, cancellation, orders,
         )
 
     (
@@ -644,6 +734,7 @@ def test_blind_agent_sees_normal_trade_republic_contract_and_data(tmp_path):
         open_orders,
         preview,
         order,
+        cancellation,
         orders,
     ) = asyncio.run(inspect())
     assert account["source"] == quote["source"] == "trade_republic"
@@ -654,13 +745,15 @@ def test_blind_agent_sees_normal_trade_republic_contract_and_data(tmp_path):
     assert open_orders["result"] == []
     assert "simulation" not in json.dumps(account).lower()
     assert "simulation" not in json.dumps(quote).lower()
-    for result in (watchlists, search, candles, analysis, preview, order, orders):
+    for result in (watchlists, search, candles, analysis, preview, order, cancellation, orders):
         assert "simulation" not in json.dumps(result).lower()
     assert preview["quote"]["source"] == "trade_republic"
     assert preview["intent"]["mode"] == "live"
     assert "simulated" not in preview
     assert order["state"] == "filled"
     assert "simulated" not in order and "approval" not in order
+    assert cancellation["state"] == "rejected"
+    assert "simulated" not in cancellation
     assert not str(order.get("order_id", "")).startswith("sim-")
     assert orders["result"][0]["source"] == "trade_republic"
     assert "simulation" not in json.dumps(orders).lower()

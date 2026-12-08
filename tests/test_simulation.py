@@ -308,6 +308,22 @@ def test_fetched_data_currency_must_match_portfolio_currency(tmp_path):
         validate_scenario(scenario)
 
 
+def test_invalid_interval_in_data_provenance_is_rejected(tmp_path):
+    scenario = _scenario(tmp_path)
+    candle_path = tmp_path / "demo.csv"
+    (tmp_path / "demo.metadata.json").write_text(
+        json.dumps({
+            "provider": "fixture",
+            "interval": 5,
+            "sha256": hashlib.sha256(candle_path.read_bytes()).hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SimulationError, match="invalid interval in data provenance"):
+        validate_scenario(scenario)
+
+
 def test_duplicate_candle_timestamps_are_rejected_before_outputs(tmp_path):
     rows = [*ROWS, ROWS[-1]]
     scenario = _scenario(tmp_path, rows=rows)

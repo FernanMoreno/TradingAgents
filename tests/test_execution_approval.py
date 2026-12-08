@@ -37,6 +37,21 @@ def test_live_always_needs_approval_even_in_auto():
     assert needed and reason == "live_account"
 
 
+def test_live_auto_requires_separate_account_opt_in_and_policy_bounds():
+    policy = ApprovalPolicy(
+        mode="auto", allow_live_auto=True, max_auto_notional=600, max_auto_pct=10,
+        require_on_weak_evidence=True,
+    )
+    assert needs_approval(_intent(qty=5, mode="live"), "strong", policy, LIMITS) == (False, "auto_mode")
+    assert needs_approval(_intent(qty=7, mode="live"), "strong", policy, LIMITS) == (True, "above_notional")
+    assert needs_approval(_intent(qty=5, mode="live"), "weak", policy, LIMITS) == (True, "weak_evidence")
+
+
+def test_live_rules_still_require_the_explicit_auto_switch():
+    policy = ApprovalPolicy(mode="rules", max_auto_notional=1000, max_auto_pct=10)
+    assert needs_approval(_intent(mode="live"), "strong", policy, LIMITS) == (True, "live_account")
+
+
 @pytest.mark.unit
 def test_rules_small_strong_buy_goes_through():
     policy = ApprovalPolicy(mode="rules", max_auto_notional=1000, max_auto_pct=5)

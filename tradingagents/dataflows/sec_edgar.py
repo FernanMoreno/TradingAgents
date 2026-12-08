@@ -373,6 +373,72 @@ def _statement(kind: str, ticker: str, freq: str, curr_date: str, title: str) ->
     return header + "\n".join(rows) + "\n"
 
 
+def fetch_company_facts(
+    ticker: str,
+    as_of: str,
+    start_date: str | None = None,
+    *,
+    limit: int = 100,
+) -> list[dict]:
+    """Return bounded SEC facts with the filing date that made each value public.
+
+    The value's fiscal ``end`` date is retained separately and is never used as
+    a substitute for the actual ``filed`` date.
+    """
+    try:
+        cutoff = date.fromisoformat(as_of)
+        start = date.fromisoformat(start_date) if start_date else None
+    except (TypeError, ValueError):
+        raise ValueError("SEC company-fact dates must be ISO dates") from None
+    if start is not None and start > cutoff:
+        raise ValueError("SEC company-fact start date cannot follow as_of")
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("SEC company-fact limit must be between 1 and 500")
+    cik = cik_for(ticker)
+    if cik is None:
+        return []
+    payload = _cached_json(_FACTS_URL.format(cik=cik), f"CIK{cik}.json")
+    concepts = ((payload.get("facts") or {}).get("us-gaap") or {})
+    selected: dict[tuple[str, str, str], dict] = {}
+    for statement in _STATEMENTS.values():
+        for label, tags in statement:
+            for tag in tags:
+                concept = concepts.get(tag)
+                if not isinstance(concept, dict):
+                    continue
+                for unit, values in (concept.get("units") or {}).items():
+                    if not isinstance(values, list):
+                        continue
+                    for fact in values:
+                        try:
+                            filed = date.fromisoformat(fact["filed"])
+                            period_end = date.fromisoformat(fact["end"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if filed > cutoff or (start is not None and filed < start):
+                            continue
+                        row = {
+                            "cik": cik,
+                            "tag": tag,
+                            "label": label,
+                            "value": fact.get("val"),
+                            "unit": unit,
+                            "period_end": period_end.isoformat(),
+                            "filed": filed.isoformat(),
+                            "form": fact.get("form"),
+                            "accession": fact.get("accn"),
+                        }
+                        key = (tag, unit, period_end.isoformat())
+                        previous = selected.get(key)
+                        if previous is None or row["filed"] > previous["filed"]:
+                            selected[key] = row
+    return sorted(
+        selected.values(),
+        key=lambda item: (item["filed"], item["period_end"], item["tag"]),
+        reverse=True,
+    )[:limit]
+
+
 def get_balance_sheet(ticker: str, freq: str = "quarterly", curr_date: str | None = None) -> str:
     """Balance sheet as filed on or before ``curr_date``."""
     return _statement("balance_sheet", ticker, freq, curr_date, "Balance Sheet")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from decimal import Decimal
 from enum import Enum
 from typing import Literal
 
@@ -64,6 +66,47 @@ class OrderIntent(BaseModel):
     # Voting (spec 026): "2/3 agree (Buy, Buy, Hold)" and the agreeing share.
     vote_summary: str | None = None
     vote_agreement: float | None = None
+
+
+class CancellationRequest(BaseModel):
+    """Auditable owner approval request for one exact broker order cancellation."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    request_id: str = Field(min_length=1, max_length=80)
+    account_key: str = Field(min_length=1, max_length=160)
+    mode: Literal["paper", "live"]
+    order_id: str = Field(min_length=1, max_length=160)
+    instrument_isin: str = Field(pattern=r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
+    exchange_id: str = Field(pattern=r"^[A-Z0-9]{2,8}$")
+    side: OrderSide
+    quantity: Decimal = Field(gt=0)
+    filled_quantity: Decimal = Field(ge=0)
+    order_type: Literal["limit", "market", "stop_market"]
+    status_before: str = Field(min_length=1, max_length=40)
+    state: Literal[
+        "pending_approval", "approved", "denied", "approval_expired", "superseded",
+        "rejected", "expired", "cancel_pending", "canceled", "filled", "unknown",
+    ] = "pending_approval"
+    requested_at: datetime
+    expires_at: datetime
+    nonce: str = Field(min_length=8, max_length=64)
+    status_after: str | None = Field(default=None, max_length=40)
+    reason: str | None = Field(default=None, max_length=160)
+    policy_hash: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _valid_times_and_fill(self):
+        for field in ("requested_at", "expires_at"):
+            value = getattr(self, field)
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError(f"{field} must include a timezone")
+            setattr(self, field, value.astimezone(timezone.utc))
+        if self.expires_at <= self.requested_at:
+            raise ValueError("cancellation request expiry must follow its request time")
+        if self.filled_quantity > self.quantity:
+            raise ValueError("filled quantity cannot exceed the order quantity")
+        return self
 
 
 class ProtectionCapabilities(BaseModel):

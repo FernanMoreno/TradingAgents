@@ -8,7 +8,11 @@ from pathlib import Path
 import typer
 
 from cli.simulation_data import fetch_history
-from tradingagents.evaluation import read_agent_evaluation, run_agent_evaluation
+from tradingagents.evaluation import (
+    read_agent_evaluation,
+    run_agent_evaluation,
+    run_scenario_matrix,
+)
 from tradingagents.simulation import (
     SimulationError,
     read_report,
@@ -121,6 +125,32 @@ def evaluate_agent(
     if benchmark.get("status") == "available":
         typer.echo(f"Equal-weight buy-and-hold: {benchmark['total_return_pct']:.4f}%")
     typer.echo(f"Report: {run_dir / 'report.json'}")
+
+
+@sim_app.command("evaluate-agent-matrix")
+def evaluate_agent_matrix(
+    matrix: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),  # noqa: B008
+    output_root: Path | None = typer.Option(None, "--output-root", help="Matrix output root."),  # noqa: B008
+) -> None:
+    """Evaluate independent scenarios and compare them under one shared model budget."""
+    try:
+        matrix_dir = run_scenario_matrix(matrix, output_root=output_root)
+        report = json.loads((matrix_dir / "report.json").read_text(encoding="utf-8"))
+    except SimulationError as exc:
+        _fail(exc)
+    except (OSError, json.JSONDecodeError) as exc:
+        _fail(SimulationError(f"cannot read completed matrix report ({type(exc).__name__})"))
+    except ValueError as exc:
+        _fail(SimulationError(f"scenario matrix failed ({type(exc).__name__})"))
+    typer.echo(f"Scenario matrix: {matrix_dir}")
+    typer.echo(
+        f"Runs: {len(report['runs'])}; model cost: ${report['aggregate_model_cost_usd']:.4f} / "
+        f"${report['total_budget_usd']:.4f}; status: {report['status']}"
+    )
+    for item in report["runs"]:
+        comparison = item["comparability"]["status"]
+        typer.echo(f"{item['run_id']} [{item['role']}]: {item['status']} ({comparison})")
+    typer.echo(f"Report: {matrix_dir / 'report.json'}")
 
 
 @sim_app.command("fetch")

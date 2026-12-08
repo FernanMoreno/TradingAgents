@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Literal
 
+from tradingagents.evaluation.decision_context import DecisionRecordInput
+
 CandleRange = Literal["1d", "5d", "1m", "3m", "1y", "5y", "max"]
 
 
@@ -42,6 +44,11 @@ def create_server(
     local_write = ToolAnnotations(
         readOnlyHint=False, destructiveHint=False, openWorldHint=not simulated or blind
     )
+    order_write = ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=not simulated or blind,
+        openWorldHint=not simulated or blind,
+    )
 
     descriptions = {
         "tr_account_snapshot": "Read cash, positions, open orders, source, and observation time.",
@@ -67,15 +74,35 @@ def create_server(
             "Read available company profile and dated SEC filing metadata. Current profile snapshots "
             "are not valid for historical decisions."
         ),
+        "tr_research_bundle": (
+            "Build a bounded candidate brief with current cash, positions and favorites plus exact-listing "
+            "quote, candle history, supported indicators, dated multi-source research and explicit gaps. "
+            "Current-only or undated company context is labeled and excluded from historical evidence."
+        ),
         "tr_orders": "Read normalized orders and fill state.",
+        "tr_decision_context": (
+            "Read the current account snapshot, configured non-secret risk mandate, requested candidate "
+            "identity briefs, and bounded prior structured decisions available as of now. Current account "
+            "and mandate facts are authoritative; identity-only candidates need separate research calls."
+        ),
+        "tr_record_decision": (
+            "Append one bounded structured decision assertion to the authenticated account journal. "
+            "The server supplies timestamps and provenance; this cannot change order authority or risk limits."
+        ),
         "tr_preview_order": "Preview a supported order and current risk checks; it never sends an order.",
         "tr_request_order": (
-            "Stage an exact order in the local manual-approval queue; does not dispatch to the broker."
+            "Request an exact order. By default it enters the owner-approval queue. If the account policy "
+            "sets allow_live_auto=true, it may dispatch only when every live authorization and final risk "
+            "gate passes."
             if not simulated or blind
             else (
-                "Create a simulated order in the local in-memory account; fills and balances are synthetic. "
-                "This tool cannot approve or dispatch a live order."
+                "Create an order in the local in-memory account; fills and balances are synthetic. "
+                "This never dispatches to a live broker."
             )
+        ),
+        "tr_request_cancel_order": (
+            "Request cancellation of one exact open order. Live cancellation waits for owner approval; "
+            "the service rechecks broker status and will not replace the order until cancellation is confirmed."
         ),
     }
     if simulated and not blind:
@@ -217,6 +244,57 @@ def create_server(
         )
 
     @server.tool(
+        name="tr_research_bundle",
+        description=descriptions["tr_research_bundle"],
+        annotations=read_only,
+        structured_output=True,
+    )
+    async def tr_research_bundle(
+        isin: str,
+        exchange_id: str | None = None,
+        range_: CandleRange = "1y",
+        indicators: list[str] | None = None,
+        news_query: str | None = None,
+        news_start_date: str | None = None,
+        news_end_date: str | None = None,
+        news_limit: int = 10,
+        company_lookback_days: int = 365,
+    ) -> dict[str, Any]:
+        """Join current account/favorites context with one exact candidate's research."""
+        return await safe_call(
+            service.research_bundle,
+            isin,
+            exchange_id,
+            range_=range_,
+            indicators=indicators,
+            news_query=news_query,
+            news_start_date=news_start_date,
+            news_end_date=news_end_date,
+            news_limit=news_limit,
+            company_lookback_days=company_lookback_days,
+        )
+
+    @server.tool(
+        name="tr_decision_context",
+        description=descriptions["tr_decision_context"],
+        annotations=read_only,
+        structured_output=True,
+    )
+    async def tr_decision_context(candidate_isins: list[str] | None = None) -> dict[str, Any]:
+        """Read current account truth and bounded relevant structured decision memory."""
+        return await safe_call(service.decision_context, candidate_isins=candidate_isins)
+
+    @server.tool(
+        name="tr_record_decision",
+        description=descriptions["tr_record_decision"],
+        annotations=local_write,
+        structured_output=True,
+    )
+    async def tr_record_decision(record: DecisionRecordInput) -> dict[str, Any]:
+        """Append one structured record; timestamps and source identity remain server-owned."""
+        return await safe_call(service.record_decision, record.model_dump(mode="json"))
+
+    @server.tool(
         name="tr_orders",
         description=descriptions["tr_orders"],
         annotations=read_only,
@@ -254,7 +332,7 @@ def create_server(
     @server.tool(
         name="tr_request_order",
         description=descriptions["tr_request_order"],
-        annotations=local_write,
+        annotations=order_write,
         structured_output=True,
     )
     async def tr_request_order(
@@ -275,5 +353,15 @@ def create_server(
             order_type=order_type,
             limit_price=limit_price,
         )
+
+    @server.tool(
+        name="tr_request_cancel_order",
+        description=descriptions["tr_request_cancel_order"],
+        annotations=local_write,
+        structured_output=True,
+    )
+    async def tr_request_cancel_order(order_id: str) -> dict[str, Any]:
+        """Request cancellation of one exact order; live execution requires owner approval."""
+        return await safe_call(service.request_cancel_order, order_id)
 
     return server

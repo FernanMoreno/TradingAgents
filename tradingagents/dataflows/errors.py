@@ -22,6 +22,22 @@ class VendorError(Exception):
     """Base for any condition where a vendor could not return usable data."""
 
 
+class SanitizedProviderError(VendorError):
+    """Provider failure carrying only a safe provider name and stable code."""
+
+    def __init__(self, provider: str, code: str, *, raw: object = None):
+        del raw  # Vendor payloads, URLs, credentials, and exception text are discarded.
+        safe_provider = provider.strip().lower() if isinstance(provider, str) else "unknown_provider"
+        safe_code = code.strip().lower() if isinstance(code, str) else "provider_failure"
+        if not safe_provider.replace("_", "").isalnum():
+            safe_provider = "unknown_provider"
+        if not safe_code.replace("_", "").replace("-", "").isalnum():
+            safe_code = "provider_failure"
+        self.provider = safe_provider[:80]
+        self.code = safe_code[:80]
+        super().__init__(f"{self.provider}:{self.code}")
+
+
 class NoMarketDataError(VendorError):
     """A vendor returned no usable rows for a symbol (empty result or stale data).
 

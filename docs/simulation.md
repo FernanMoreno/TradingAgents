@@ -16,7 +16,7 @@ The example candles are synthetic. Each run writes `events.jsonl`, `fills.csv`, 
 
 ## Trade Republic MCP evaluation
 
-`tradingagents-traderepublic-sim-mcp` exposes the same twelve `tr_*` names and input schemas as the Trade Republic MCP. It has two views over the same isolated local service:
+`tradingagents-traderepublic-sim-mcp` exposes the same sixteen `tr_*` names and input schemas as the Trade Republic MCP, including the shared cancellation request tool. It has two views over the same isolated local service:
 
 - Default mode is transparent and labels returned data with `source: "simulation"`.
 - `--blind` uses the ordinary Trade Republic tool descriptions and response provenance so the agent does not receive an explicit simulation label. It still reads only its configured local scenario and has no path to a live broker.
@@ -39,7 +39,7 @@ opencode mcp add --global --env PYTHONPATH="$(pwd)" trade_republic -- \
   "$MCP_COMMAND" --scenario "$SCENARIO" --blind
 ```
 
-The Claude profile `traderepublic_operator` uses Sonnet at medium effort and allowlists only the twelve tools from `trade_republic`. It receives no shell, browser, or live-server tools. The repository's default MCP demo remains visibly labeled for contract testing.
+The Claude profile `traderepublic_operator` uses Sonnet at medium effort and allowlists only the Trade Republic tools from `trade_republic`. It receives no shell, browser, or live-server tools. The MCP schemas and the CLI service contracts are model-agnostic: Codex, Claude, OpenCode, and other MCP clients can use the same operations. The repository's default MCP demo remains visibly labeled for contract testing.
 
 The current private evaluation scenario uses public, adjusted Yahoo Finance candles for SAP and ASML, €10,000 starting cash, and no initial holdings. It remains a fixed placeholder scenario and does not import the live account balance or favorites. Fresh local MCP processes using the current source and file-backed session read the live account and favorites successfully. The Codex MCP entry has been re-registered with an explicit workspace `PYTHONPATH`; the tool transport attached to the current Codex session still reports `Transport closed` and needs the Codex host to reload. The CSV metadata records the actual market-data provider and adjustment basis for the human reviewing the experiment.
 
@@ -95,7 +95,9 @@ Signals are matched only to timestamps present in that instrument's candles. The
 
 ## Blind Trade Republic operator
 
-The repository profile traderepublic_operator uses Claude Sonnet with medium effort and allowlists only the twelve tools from the neutral trade_republic server. It has no shell, browser, or live-server tools. For an active portfolio-management mandate, it analyzes the account and favorites, previews justified orders, submits them through the configured server, then checks the returned order and account state. An analysis-only request does not submit orders.
+The repository profile traderepublic_operator uses Claude Sonnet with medium effort and allowlists only the shared tools from the neutral trade_republic server. It has no shell, browser, or live-server tools. For an active portfolio-management mandate, it analyzes the account and favorites, previews justified orders, submits them through the configured server, then checks the returned order and account state. A cancellation request affects only the local simulated order book in blind mode. An analysis-only request does not submit orders.
+
+This profile and the chronological `evaluate-agent` runner currently use Claude Code, but the account, research, decision-journal, order, and cancellation contracts live in the shared MCP service and CLI. Another model or MCP runtime can use those same tool schemas without Claude memory or Claude-specific state.
 
 The owner knows this is an evaluation even though the agent does not. The neutral server is registered in the local client configuration to the scenario-backed MCP process. Review that configuration and the local scenario to audit the data and order state. Keep the existing live server under its separate name. Setup details are in [the blind evaluation quickstart](../specs/039-traderepublic-mcp-simulation/quickstart.md).
 
@@ -103,7 +105,7 @@ The standalone neutral MCP can still be used for a single scenario snapshot. `ev
 
 ## Chronological agent evaluation
 
-`tradingagents sim evaluate-agent` replays Claude decisions through the same twelve Trade Republic MCP tools while an external evaluator advances the account through local candles. The default 220-bar warm-up gives 200-session indicators time to populate in short scenarios. When the scenario already has a long pre-evaluation history, set `--warmup-bars 0` and choose `--start-date` to keep that earlier history available to the tools without delaying the first portfolio decision. Defaults are Sonnet, medium effort, five bars per review, ten reviews, 220 warm-up bars, and a $2 total model budget:
+`tradingagents sim evaluate-agent` currently replays Claude decisions through the same sixteen Trade Republic MCP tools while an external evaluator advances the account through local candles. The default 220-bar warm-up gives 200-session indicators time to populate in short scenarios. When the scenario already has a long pre-evaluation history, set `--warmup-bars 0` and choose `--start-date` to keep that earlier history available to the tools without delaying the first portfolio decision. Defaults are Sonnet, medium effort, five bars per review, ten reviews, 220 warm-up bars, and a $2 total model budget:
 
 ```bash
 tradingagents sim evaluate-agent path/to/scenario.json \

@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from tradingagents.dataflows.traderepublic_market_data import SUPPORTED_INDICATORS
 from tradingagents.traderepublic_mcp_server import create_server
@@ -32,6 +33,9 @@ class StubService:
     def company_context(self, isin, exchange_id=None, **kwargs):
         return {"instrument": {"isin": isin, "exchange_id": exchange_id}, "sources": [], **kwargs}
 
+    def research_bundle(self, isin, exchange_id=None, **kwargs):
+        return {"candidate": {"instrument": {"isin": isin, "exchange_id": exchange_id}}, **kwargs}
+
     def orders(self, **kwargs):
         return []
 
@@ -41,8 +45,17 @@ class StubService:
     def request_order(self, **kwargs):
         return {"state": "pending_approval", "intent_id": "intent-test"}
 
+    def request_cancel_order(self, order_id):
+        return {"state": "pending_approval", "request_id": "cancel-test", "order_id": order_id}
 
-def test_mcp_exposes_reads_preview_and_approval_queue_without_approval_or_cancel_tools():
+    def decision_context(self, candidate_isins=None):
+        return {"candidate_isins": candidate_isins or [], "prior_records": []}
+
+    def record_decision(self, record):
+        return {"recorded": True, "decision_id": record["decision_id"]}
+
+
+def test_mcp_exposes_reads_and_stages_orders_and_cancellations_without_dispatch_tools():
     server = create_server(StubService())
 
     async def scenario():
@@ -52,13 +65,25 @@ def test_mcp_exposes_reads_preview_and_approval_queue_without_approval_or_cancel
             "tr_account_snapshot", "tr_watchlists", "tr_search", "tr_instrument",
             "tr_quote", "tr_candles", "tr_analyze", "tr_orders",
             "tr_preview_order", "tr_request_order", "tr_research_news",
-            "tr_company_context",
+            "tr_company_context", "tr_research_bundle", "tr_decision_context", "tr_record_decision",
+            "tr_request_cancel_order",
         }
         by_name = {tool.name: tool for tool in tools}
         assert by_name["tr_account_snapshot"].annotations.readOnlyHint is True
         assert by_name["tr_research_news"].annotations.readOnlyHint is True
         assert by_name["tr_company_context"].annotations.readOnlyHint is True
+        assert by_name["tr_research_bundle"].annotations.readOnlyHint is True
         assert by_name["tr_request_order"].annotations.readOnlyHint is False
+        assert "allow_live_auto" in by_name["tr_request_order"].description
+        assert by_name["tr_request_order"].annotations.destructiveHint is True
+        assert by_name["tr_decision_context"].annotations.readOnlyHint is True
+        assert by_name["tr_record_decision"].annotations.readOnlyHint is False
+        assert by_name["tr_request_cancel_order"].annotations.readOnlyHint is False
+        decision_schema = json.dumps(by_name["tr_record_decision"].inputSchema)
+        assert "invalidation_conditions" in decision_schema
+        assert '"as_of"' not in decision_schema
+        assert '"created_at"' not in decision_schema
+        assert '"source_fingerprint"' not in decision_schema
         news = await server.call_tool("tr_research_news", {
             "query": "SAP earnings", "start_date": "2026-01-01",
             "end_date": "2026-01-31", "limit": 5,
@@ -66,17 +91,37 @@ def test_mcp_exposes_reads_preview_and_approval_queue_without_approval_or_cancel
         context = await server.call_tool("tr_company_context", {
             "isin": "DE0007164600", "exchange_id": "LSX",
         })
+        bundle = await server.call_tool("tr_research_bundle", {
+            "isin": "DE0007164600", "exchange_id": "LSX",
+            "range_": "1y", "indicators": ["rsi"],
+        })
+        decisions = await server.call_tool("tr_decision_context", {
+            "candidate_isins": ["DE0007164600"],
+        })
+        recorded = await server.call_tool("tr_record_decision", {
+            "record": {
+                "decision_id": "d-1", "instruments": [], "action": "hold",
+                "thesis_summary": "Hold until new dated evidence changes the thesis.",
+                "invalidation_conditions": [],
+                "evidence_refs": [], "order_refs": [], "outcome": "not_applicable",
+            },
+        })
+        cancellation = await server.call_tool("tr_request_cancel_order", {"order_id": "order-1"})
         result = await server.call_tool("tr_request_order", {
             "isin": "DE0007164600", "exchange_id": "LSX", "side": "buy",
             "quantity": 1, "order_type": "limit", "limit_price": 100,
         })
-        return result, news, context
+        return result, news, context, bundle, decisions, recorded, cancellation
 
-    result, news, context = asyncio.run(scenario())
+    result, news, context, bundle, decisions, recorded, cancellation = asyncio.run(scenario())
     assert "intent-test" in str(result)
     assert "pending_approval" in str(result)
     assert "available" in str(news)
     assert "DE0007164600" in str(context)
+    assert "DE0007164600" in str(bundle)
+    assert "DE0007164600" in str(decisions)
+    assert "d-1" in str(recorded)
+    assert "pending_approval" in str(cancellation)
 
 
 def test_mcp_runs_blocking_service_methods_outside_the_async_tool_loop():
