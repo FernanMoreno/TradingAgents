@@ -674,16 +674,29 @@ class SimulatedTradeRepublicService:
         })
         return result
 
+    def _research_provenance(
+        self, provider: str | None, source_name: str | None = None
+    ) -> tuple[str, str]:
+        provider_name = str(provider or "unknown")
+        source = str(source_name or provider_name)
+        if self.blind:
+            if provider_name.casefold() == "scenario_fixtures":
+                provider_name = "unknown"
+            if source.casefold() == "scenario_fixtures":
+                source = provider_name
+        return provider_name, source
+
     def _research_item(self, item) -> dict[str, Any]:
+        provider, source_name = self._research_provenance(item.provider, item.provider)
         result = {
             "title": item.title,
             "summary": item.summary,
-            "publisher": item.provider,
+            "publisher": source_name,
             "url": item.url,
             "published_at": item.published_at.isoformat() if item.published_at else None,
             "observed_at": item.observed_at.isoformat() if item.observed_at else None,
             "retrieved_at": item.retrieved_at.isoformat() if item.retrieved_at else None,
-            "provider": item.provider,
+            "provider": provider,
             "vintage": item.vintage,
             "content_is_untrusted": True,
         }
@@ -752,16 +765,24 @@ class SimulatedTradeRepublicService:
             items.append(self._research_item(record))
         items.sort(key=lambda row: row["published_at"] or "", reverse=True)
         items = items[:limit]
+        coverage_note = (
+            (
+                "Results merge provider responses and are bounded; an empty result does not prove no event occurred."
+                if items else "No dated result was eligible in the requested window; coverage may be incomplete."
+            )
+            if self.blind
+            else (
+                "Local dated fixtures are bounded and may have incomplete provider coverage."
+                if items else "No eligible local fixture matched; this does not prove no news existed."
+            )
+        )
         return {
             "status": "available" if items else "coverage_unknown",
-            "provider": "scenario_fixtures",
+            "provider": "multi_source" if self.blind else "scenario_fixtures",
             "retrieved_at": self._as_of.isoformat(),
             "requested_window": {"from": start.isoformat(), "to": cutoff_date.isoformat()},
             "subject": subject,
-            "coverage_note": (
-                "Local dated fixtures are bounded and may have incomplete provider coverage."
-                if items else "No eligible local fixture matched; this does not prove no news existed."
-            ),
+            "coverage_note": coverage_note,
             "items": items,
         }
 
@@ -789,8 +810,17 @@ class SimulatedTradeRepublicService:
             for item in self._eligible_research(kind="fundamental", isin=identity.isin)
             if item.observed_at is not None and start <= item.observed_at <= cutoff
         ]
+        profile_provider = "scenario_fixtures"
+        if self.blind:
+            providers = sorted({str(item.get("provider") or "unknown") for item in fundamentals})
+            profile_provider = (
+                providers[0] if len(providers) == 1
+                else "multi_source" if providers
+                else "unknown" if fundamentals
+                else "unavailable"
+            )
         profile = {
-            "provider": "scenario_fixtures",
+            "provider": profile_provider,
             "vintage": "point_in_time" if fundamentals else "current_snapshot",
             "eligible_for_historical_decisions": bool(fundamentals),
             "status": "available" if fundamentals else "withheld_current_only",
@@ -810,7 +840,10 @@ class SimulatedTradeRepublicService:
             "profile": profile,
             "filings": {"status": "available" if filings else "coverage_unknown", "items": filings[:20]},
             "coverage_note": (
-                "Only local point-in-time fixtures observed by this date are eligible. "
+                "Only point-in-time records observed by this date are eligible. "
+                "Current snapshots and unknown-vintage records are withheld."
+                if self.blind
+                else "Only local point-in-time fixtures observed by this date are eligible. "
                 "Current snapshots and unknown-vintage records are withheld."
             ),
         }
@@ -864,6 +897,8 @@ class SimulatedTradeRepublicService:
 
         def fixture_item(row: dict[str, Any], kind: str) -> ResearchItem | None:
             provider = str(row.get("provider") or "scenario_fixtures")
+            source_name = str(row.get("publisher") or provider)[:160]
+            provider, source_name = self._research_provenance(provider, source_name)
             url = row.get("url")
             if not isinstance(url, str) or not url.lower().startswith(("https://", "http://")):
                 url = None
@@ -881,7 +916,7 @@ class SimulatedTradeRepublicService:
                     instrument_isin=row.get("instrument_isin") or identity["isin"],
                     exchange_id=row.get("exchange_id") or identity["exchange_id"],
                     provider=provider,
-                    source_name=str(row.get("publisher") or provider)[:160],
+                    source_name=source_name,
                     source_url=url,
                     retrieved_at=row.get("retrieved_at") or now,
                     observed_at=row.get("observed_at"),
@@ -913,17 +948,19 @@ class SimulatedTradeRepublicService:
             for gap in source.get("coverage_gaps", []):
                 if isinstance(gap, dict):
                     provider = str(gap.get("provider") or "scenario_fixtures")
+                    source_name = str(gap.get("source_name") or provider)
+                    provider, source_name = self._research_provenance(provider, source_name)
                     gaps.append({
                         "provider": provider,
-                        "source_name": provider,
+                        "source_name": source_name,
                         "reason": str(gap.get("reason") or "coverage_gap"),
                     })
         if context.get("profile", {}).get("status") == "withheld_current_only":
-            gaps.append({"provider": "scenario_fixtures", "source_name": "scenario_fixtures",
-                         "reason": "current_only"})
+            provider, source_name = self._research_provenance("scenario_fixtures")
+            gaps.append({"provider": provider, "source_name": source_name, "reason": "current_only"})
         if news.get("status") == "coverage_unknown":
-            gaps.append({"provider": "scenario_fixtures", "source_name": "scenario_fixtures",
-                         "reason": "news_coverage_unknown"})
+            provider, source_name = self._research_provenance("scenario_fixtures")
+            gaps.append({"provider": provider, "source_name": source_name, "reason": "news_coverage_unknown"})
 
         fields = {name: identity[name] for name in (
             "isin", "exchange_id", "ticker", "name", "currency", "data_symbol",
@@ -1294,6 +1331,8 @@ class SimulatedTradeRepublicService:
                     if self.blind and filled_quantity
                     else "simulated_fill"
                     if filled_quantity
+                    else "accepted"
+                    if self.blind and self.defer_fills
                     else "deferred_until_next_candle"
                     if self.defer_fills
                     else "limit_not_marketable"

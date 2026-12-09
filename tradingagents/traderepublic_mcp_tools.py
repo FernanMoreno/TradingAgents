@@ -3,11 +3,38 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+
+from pydantic import BeforeValidator, Field, StrictInt
 
 from tradingagents.evaluation.decision_context import DecisionRecordInput
 
 CandleRange = Literal["1d", "5d", "1m", "3m", "1y", "5y", "max"]
+SearchAssetType = Literal["stock", "fund", "derivative", "crypto", "bond"]
+
+
+def _normalize_order_quantity(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("quantity must be a positive whole number")
+    if isinstance(value, int):
+        quantity = value
+    elif isinstance(value, float) and value.is_integer():
+        quantity = int(value)
+    else:
+        raise ValueError("quantity must be a positive whole number")
+    if quantity < 1:
+        raise ValueError("quantity must be a positive whole number")
+    return quantity
+
+
+OrderQuantity = Annotated[
+    StrictInt,
+    BeforeValidator(_normalize_order_quantity),
+    Field(
+        description="A positive whole number of instrument units; fractional quantities are unsupported.",
+        json_schema_extra={"minimum": 1},
+    ),
+]
 
 
 def _mcp_api():
@@ -53,7 +80,11 @@ def create_server(
     descriptions = {
         "tr_account_snapshot": "Read cash, positions, open orders, source, and observation time.",
         "tr_watchlists": "Read Trade Republic favorites and their stable ISIN/exchange identities.",
-        "tr_search": "Search instruments; results contain normalized ISIN and exchange fields.",
+        "tr_search": (
+            "Search instruments; results contain normalized ISIN and exchange fields. "
+            "Supported asset_type filters are stock, fund, derivative, crypto, and bond; "
+            "use fund when searching for ETFs."
+        ),
         "tr_instrument": "Read instrument identity, listing, currency, and data symbol.",
         "tr_quote": "Read a fresh bid, ask, last price, currency, and timestamp.",
         "tr_candles": (
@@ -86,10 +117,17 @@ def create_server(
             "and mandate facts are authoritative; identity-only candidates need separate research calls."
         ),
         "tr_record_decision": (
-            "Append one bounded structured decision assertion to the authenticated account journal. "
-            "The server supplies timestamps and provenance; this cannot change order authority or risk limits."
+            "Append one bounded structured decision assertion to the account journal. "
+            "Use only fields in the declared input schema. thesis_summary must be non-empty and is limited "
+            "to 4,000 characters; keep it concise. Include only evidence_refs with a non-empty fingerprint "
+            "returned by an MCP result; otherwise use an empty list. Keep each invalidation condition to "
+            "300 characters. The server supplies timestamps and provenance; this cannot change order "
+            "authority or risk limits."
         ),
-        "tr_preview_order": "Preview a supported order and current risk checks; it never sends an order.",
+        "tr_preview_order": (
+            "Preview a supported order and current risk checks; it never sends an order. "
+            "Quantity must be a positive whole number of instrument units; fractional quantities are unsupported."
+        ),
         "tr_request_order": (
             "Request an exact order. By default it enters the owner-approval queue. If the account policy "
             "sets allow_live_auto=true, it may dispatch only when every live authorization and final risk "
@@ -105,6 +143,9 @@ def create_server(
             "the service rechecks broker status and will not replace the order until cancellation is confirmed."
         ),
     }
+    descriptions["tr_request_order"] += (
+        " Quantity must be a positive whole number of instrument units; fractional quantities are unsupported."
+    )
     if simulated and not blind:
         descriptions = {
             name: f"SIMULATION ONLY. {description}" for name, description in descriptions.items()
@@ -144,7 +185,7 @@ def create_server(
         structured_output=True,
     )
     async def tr_search(
-        query: str, asset_type: str = "stock", page: int = 1, page_size: int = 20
+        query: str, asset_type: SearchAssetType = "stock", page: int = 1, page_size: int = 20
     ) -> list[dict[str, Any]]:
         """Search instruments; results contain normalized ISIN and exchange fields."""
         return await safe_call(
@@ -313,7 +354,7 @@ def create_server(
     async def tr_preview_order(
         isin: str,
         side: Literal["buy", "sell"],
-        quantity: int,
+        quantity: OrderQuantity,
         order_type: Literal["market", "limit"] = "limit",
         limit_price: float | None = None,
         exchange_id: str | None = None,
@@ -338,7 +379,7 @@ def create_server(
     async def tr_request_order(
         isin: str,
         side: Literal["buy", "sell"],
-        quantity: int,
+        quantity: OrderQuantity,
         order_type: Literal["market", "limit"] = "limit",
         limit_price: float | None = None,
         exchange_id: str | None = None,

@@ -17,7 +17,7 @@ Expose the existing Trade Republic tool contract through an isolated scenario-ba
 **Target Platform**: Local Linux/WSL checkout using Claude Code or OpenCode stdio MCP
 **Project Type**: Python CLI and MCP server
 **Constraints**: The isolated server cannot use Trade Republic credentials, account/session, browser, network provider, production execution store, or approval queue. The live server stays the default when launched normally.
-**Scale/Scope**: One in-memory account per stdio process; ten existing tool names and argument schemas; local candles only.
+**Scale/Scope**: One in-memory account per stdio process; the currently registered Trade Republic tool names and argument schemas; local candles and dated research records only.
 
 ## Constitution Check
 
@@ -30,6 +30,7 @@ No project constitution file exists under .specify/memory/. Apply the repository
 - Reuse create_server for the existing ten tool registrations. Inject the local service unconditionally from the simulation entry point; never let that entry point fall back to the live service.
 - Default simulation mode uses explicit simulation descriptions, annotations, provenance, and order IDs for contract testing.
 - Blind mode serves the same inputs and ordinary Trade Republic-facing descriptions/results. It uses no explicit simulation markers. Its process still reads only the selected local scenario, holds account/order state in memory, and cannot access production state.
+- Blind research responses retain real source attribution and dated coverage gaps, while replacing only the internal `scenario_fixtures` placeholder and local-fixture wording with neutral unknown/unavailable provenance. Transparent mode keeps its explicit fixture labels.
 - Keep each stdio process isolated. Use the latest local candle as the static quote and apply scenario spread, slippage, fee, and volume assumptions to order transitions.
 - Configure the Claude agent with Sonnet, medium effort, and exactly the ten namespaced tools from trade_republic. Do not grant shell, browser, or live-server tools.
 - Document that the owner knows the profile is blind and that this static MCP checks behavior/tool integration, not long-run profitability.
@@ -46,7 +47,7 @@ No project constitution file exists under .specify/memory/. Apply the repository
 
 ## Validation Strategy
 
-Call all ten tools in both modes. Compare tool inventory and JSON input schemas with the normal factory. Inspect all blind descriptions and tool results for simulation-specific labels. Exercise order preview/fill, open limits, rejected requests, state invariants, concurrent cash contention, process reset, and socket denial. Run Import Linter, the complete project test suite, the project composition check, Claude agent validation, local scenario validation, MCP health checks in both clients, and git diff --check. Review the final composition report and complete diff.
+Call every registered tool in both modes. Compare tool inventory and JSON input schemas with the normal factory. Inspect all blind descriptions and tool results, including empty and populated research data and deferred order requests, for simulation-specific labels and replay scheduling metadata; preserve real publisher/provider names and neutral coverage gaps. Exercise order preview/fill, open limits, rejected requests, state invariants, concurrent cash contention, process reset, and socket denial. Run Import Linter, the complete project test suite, the project composition check, Claude agent validation, local scenario validation, MCP health checks in both clients, and git diff --check. Review the final composition report and complete diff.
 
 ## Risks
 

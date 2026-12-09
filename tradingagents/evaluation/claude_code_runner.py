@@ -73,6 +73,8 @@ def _summarize_stream(stdout: str) -> dict[str, Any]:
     final = None
     cost = None
     provider_model_id = None
+    result_subtype = None
+    result_is_error = False
     tool_calls: list[dict[str, Any]] = []
     pending_ids: dict[str, str] = {}
     for line in stdout.splitlines():
@@ -89,6 +91,10 @@ def _summarize_stream(stdout: str) -> dict[str, Any]:
                 provider_model_id = model_id.strip()
         if event_type == "result":
             final = event.get("result") or final
+            subtype = event.get("subtype")
+            if isinstance(subtype, str):
+                result_subtype = subtype
+            result_is_error = bool(event.get("is_error"))
             raw_cost = event.get("total_cost_usd")
             if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
                 cost = float(raw_cost)
@@ -127,6 +133,8 @@ def _summarize_stream(stdout: str) -> dict[str, Any]:
         "cost_usd": cost,
         "tool_calls": tool_calls,
         "provider_model_id": provider_model_id,
+        "result_subtype": result_subtype,
+        "result_is_error": result_is_error,
     }
 
 
@@ -239,14 +247,25 @@ class ClaudeCodeRunner:
         except OSError as exc:
             raise ClaudeRunnerError(f"Claude Code could not be started ({type(exc).__name__})") from None
         duration = time.monotonic() - started
+        result = _summarize_stream(completed.stdout)
+        if result["result_subtype"] == "error_max_budget_usd":
+            return {
+                **result,
+                "response": "",
+                "turn_status": "budget_exhausted",
+                "duration_seconds": duration,
+                "model": model,
+                "effort": effort,
+                "cost_reported": result["cost_usd"] is not None,
+            }
         if completed.returncode != 0:
             # Do not echo stderr: it can contain local paths or authentication diagnostics.
             raise ClaudeRunnerError(f"Claude Code evaluation turn failed (exit {completed.returncode})")
-        result = _summarize_stream(completed.stdout)
-        if not result["response"]:
+        if result["result_is_error"] or not result["response"]:
             raise ClaudeRunnerError("Claude Code returned no final response")
         return {
             **result,
+            "turn_status": "completed",
             "duration_seconds": duration,
             "model": model,
             "effort": effort,

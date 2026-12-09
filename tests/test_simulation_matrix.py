@@ -84,6 +84,7 @@ def _manifest(
     roles: list[str] | None = None,
     total_budget_usd: float = 1.0,
     run_ids: list[str] | None = None,
+    min_turn_budget_usd: float = 0.25,
 ) -> Path:
     selected_roles = roles or ["development"] * (len(scenarios) - 1) + ["holdout"]
     selected_ids = run_ids or [f"run-{index + 1}" for index in range(len(scenarios))]
@@ -97,6 +98,7 @@ def _manifest(
             "max_steps": 1,
             "every_n_bars": 1,
             "warmup_bars": 0,
+            "min_turn_budget_usd": min_turn_budget_usd,
         },
         "runs": [
             {
@@ -193,6 +195,7 @@ def test_matrix_labels_holdout_and_isolates_each_run_output_and_agent_inputs(tmp
     assert [Path(call["scenario_path"]) for call in runner.calls] == [path.resolve() for path in scenarios]
     assert len({call["workdir"] for call in runner.calls}) == 3
     assert [item["universe"] for item in runs] == [["S0"], ["S1"], ["S2"]]
+    assert all(item["agent_execution"]["status"] == "completed" for item in runs)
 
 
 def test_matrix_marks_currency_interval_and_price_basis_mismatches(tmp_path):
@@ -230,7 +233,9 @@ def test_matrix_enforces_one_aggregate_model_cost_ceiling(tmp_path):
         _write_scenario(tmp_path, f"scenario-{index}", symbol=f"S{index}")
         for index in range(3)
     ]
-    manifest = _manifest(tmp_path, scenarios, total_budget_usd=0.15)
+    manifest = _manifest(
+        tmp_path, scenarios, total_budget_usd=0.15, min_turn_budget_usd=0.0
+    )
     runner = CostedHoldRunner(maximum_call_cost=0.06)
     _, run_scenario_matrix = _matrix_api()
 

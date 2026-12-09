@@ -2,7 +2,7 @@
 
 ## Graph refresh
 
-Graphify was refreshed from the current `main` worktree with code-only AST extraction and clustering. `graphify-out/graph.json` contains 7,624 nodes, 21,408 edges, and 273 communities. The incremental refresh re-extracted 3 changed code files and reused 378 unchanged files. It skipped 98 non-code files (88 documents and 10 images), because this run did not use an LLM extraction key; the conclusions below were checked against source and tests. The graph directly links the live cancellation request to its provider read, audit, persistent request model, and cancellation tests; it links the common live authorization gate to both the CLI and broker service; it links bounded decision records to both live and simulated services; and it links the evaluator to the CLI, scenario-matrix runner, fills, and Claude runner.
+Graphify was refreshed from the current `main` worktree with code-only AST extraction. `graphify-out/graph.json` contains 7,707 nodes, 21,590 links, and 269 communities. The latest incremental refresh re-extracted four AST files (13 of 498 scanned files had changed); Graphify retained 725 nodes from 86 files that left its scan corpus under its fail-closed policy. It skipped semantic extraction for documentation/images; the conclusions below were checked against source and tests. The graph directly links the live cancellation request to its provider read, audit, persistent request model, and cancellation tests; it links the common live authorization gate to both the CLI and broker service; it links bounded decision records to both live and simulated services; and it links the evaluator to the CLI, scenario-matrix runner, fills, Claude runner, and Codex runner.
 
 ## Composed system paths
 
@@ -37,7 +37,7 @@ The shared MCP factory defines 16 `tr_*` tools and receives a service adapter. T
   -> frequency-aware metrics, benchmark, provenance, traces, and report
 ```
 
-The current chronological subprocess runner is Claude Code because the measured pilot used Sonnet at medium effort. That runner is an adapter at the evaluation boundary, not the owner of the MCP contract, trading policy, decision journal, or account state. The blind service uses the same service-facing tool contract without a live broker, session credential, network research fetch, evaluator clock tool, or simulation label in agent responses. It persists only evaluator-owned simulation state and the structured run journal between steps; Claude's automatic memory/session persistence is disabled for this runner.
+The chronological subprocess adapters are Claude Code and Codex CLI. Both are provider-specific adapters at the evaluation boundary, not owners of the MCP contract, trading policy, decision journal, or account state. Codex uses Code Mode only to orchestrate the scenario MCP, with top-level `web_search = "disabled"`, shell and other built-ins disabled, and no session persistence. Both runners remove broker credentials and expose only the local Trade Republic simulator. The blind service uses the same service-facing tool contract without a live broker, network research fetch, evaluator clock tool, or simulation label in agent responses. The evaluator owns simulation state and the structured run journal between steps.
 
 ## Cross-boundary invariants reviewed
 
@@ -48,6 +48,10 @@ The current chronological subprocess runner is Claude Code because the measured 
 - **Time and fills:** evaluator time is private and applied to every blind quote, candle, and research query. Future observations are filtered. A decision at candle close cannot fill against that same candle; the evaluator owns later fills, fees, slippage, volume constraints, equity, and benchmarks.
 - **Persistence and isolation:** SQLite transitions and unique active-cancellation indexes protect competing requests. Simulation imports neither the live broker/execution path nor network providers. Public tool responses omit session and internal cancellation-scope secrets.
 - **Model/runtime boundary:** live and blind MCP order descriptions and annotations match, so the blind evaluator receives no simulation label; both identify conditional live dispatch and mark order requests as potentially destructive. Transparent simulation descriptions identify local-only effects. The shared schemas and service policies have tests outside the Claude runner. MCP-host configuration remains client-specific, as expected; trading authority and memory are not.
+
+## Latest MCP contract regression
+
+The first 41-review blind evaluation exposed two schema-to-model mismatches. `tr_search` previously accepted any string in its MCP schema while the shared service accepted only `stock`, `fund`, `derivative`, `crypto`, or `bond`; the agent tried `etf`, so the service rejected two searches. The MCP schema now publishes that exact enum, its description directs ETF searches to `fund`, and the shared operator instructions say the same. `tr_record_decision` originally capped `thesis_summary` at 1,200 characters without telling the agent; six writes exceeded that bound. Later audits found oversized summaries, an undeclared `thesis_summary2`, a fractional preview quantity, an empty evidence fingerprint, and an empty summary. The shared journal cap is now 4,000 characters; prompt guidance requires a non-empty summary and only valid fingerprints, while the input model joins numeric summary continuations into one bounded field and still rejects other extras. Both order schemas specify positive integer instrument units; runtime validation rejects booleans, fractions, and non-positive values while normalizing integral JSON floats to integers. Tests exercise 2,500-character records, continuation joining, the 4,000-character bound, both order schemas, and runtime rejection before service invocation. Graphify links `tr_record_decision()` to the shared input model and the model to both live and simulated persistence; source inspection confirms the preview/request handlers use the same `OrderQuantity` schema alias.
 
 ## Composition checks and evidence
 
@@ -64,7 +68,7 @@ The current chronological subprocess runner is Claude Code because the measured 
 
 ## Residual risks
 
-- The chronological autonomous evaluator currently has a Claude Code runner only. Other MCP runtimes can use the shared operations, policies, and CLI, but they do not yet have a parallel chronological-runner adapter.
+- The chronological autonomous evaluator currently supports Claude Code and Codex runners. Other MCP runtimes can use the shared operations, policies, and CLI, but they do not yet have a parallel chronological-runner adapter.
 - Historical prices from public data providers may use an adjustment basis different from Trade Republic execution prices. Taxes, currency conversion, corporate actions, market impact, and all execution costs are not fully represented in every scenario; reports must be interpreted using their per-run assumptions.
 - Results depend on available point-in-time news and filing history. Empty historical fixtures or provider outages are coverage gaps, not evidence that no catalyst existed.
 - The completed blind experiments are evaluation evidence, not proof of a repeatable market edge or future profitability.

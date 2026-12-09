@@ -12,6 +12,7 @@ from tradingagents.evaluation.traderepublic_agent_evaluator import (
     run_agent_evaluation,
 )
 from tradingagents.simulated_traderepublic_service import SimulatedTradeRepublicService
+from tradingagents.simulation import SimulationError
 
 _ISIN = "ZZ0000000008"
 
@@ -177,12 +178,314 @@ def test_claude_runner_only_configures_the_blind_mcp_and_no_builtin_tools(tmp_pa
     assert result["provider_model_id"] == "claude-sonnet-4-5-20250929"
 
 
+def test_claude_runner_returns_structured_budget_exhaustion_cost_without_stderr(
+    tmp_path, monkeypatch
+):
+    import tradingagents.evaluation.claude_code_runner as claude_runner
+
+    def fake_run(command, **_kwargs):
+        events = [
+            {
+                "type": "assistant",
+                "message": {"content": [{
+                    "type": "tool_use", "id": "tool-1",
+                    "name": "mcp__trade_republic__tr_quote", "input": {"isin": _ISIN},
+                }]},
+            },
+            {
+                "type": "user",
+                "message": {"content": [{
+                    "type": "tool_result", "tool_use_id": "tool-1", "content": "quote data",
+                }]},
+            },
+            {
+                "type": "result",
+                "subtype": "error_max_budget_usd",
+                "is_error": True,
+                "result": "private provider diagnostic",
+                "total_cost_usd": 0.0070888,
+            },
+        ]
+        return CompletedProcess(
+            command, 1, "\n".join(json.dumps(item) for item in events),
+            "private auth diagnostic",
+        )
+
+    monkeypatch.setattr(claude_runner.shutil, "which", lambda _name: "/usr/bin/claude")
+    monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
+
+    result = ClaudeCodeRunner().run(
+        "Review the account.", scenario_path=tmp_path / "scenario.json",
+        as_of="2026-01-07T00:00:00Z", portfolio_state={"cash": "1000"},
+        order_log_path=tmp_path / "orders.json",
+        decision_journal_path=tmp_path / "decision-journal.json", workdir=tmp_path / "step",
+        model="sonnet", effort="medium", max_budget_usd=0.01,
+    )
+
+    assert result["turn_status"] == "budget_exhausted"
+    assert result["cost_usd"] == 0.0070888
+    assert result["cost_reported"] is True
+    assert result["response"] == ""
+    assert result["tool_calls"][0]["name"] == "mcp__trade_republic__tr_quote"
+    assert "private" not in repr(result)
+
+
+def test_agent_evaluation_preserves_budget_limited_order_and_reported_cost(tmp_path):
+    class BudgetStopAfterOrderRunner:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, _prompt, **kwargs):
+            self.calls.append(kwargs["as_of"])
+            if len(self.calls) == 1:
+                return {
+                    "response": "Mantener efectivo con los datos disponibles.",
+                    "cost_usd": 0.1,
+                    "cost_reported": True,
+                    "duration_seconds": 1.0,
+                }
+            service = SimulatedTradeRepublicService(
+                kwargs["scenario_path"], blind=True, as_of=kwargs["as_of"],
+                portfolio_state=kwargs["portfolio_state"], defer_fills=True,
+                order_log_path=kwargs["order_log_path"],
+            )
+            order = service.request_order(
+                isin=_ISIN, exchange_id="LSX", side="buy", quantity=10,
+                order_type="market",
+            )
+            assert order["state"] == "open"
+            return {
+                "response": "",
+                "turn_status": "budget_exhausted",
+                "cost_usd": 1.15,
+                "cost_reported": True,
+                "duration_seconds": 1.0,
+                "tool_calls": [{"name": "mcp__trade_republic__tr_request_order", "input": {}}],
+            }
+
+    runner = BudgetStopAfterOrderRunner()
+    run_dir = run_agent_evaluation(
+        _scenario(tmp_path), runner=runner, output_root=tmp_path / "runs",
+        run_id="budget-exhausted-agent", max_steps=4, every_n_bars=1, warmup_bars=0,
+        max_budget_usd=1.2,
+    )
+    report = read_agent_evaluation(run_dir)
+    trace = json.loads((run_dir / "decision_trace.json").read_text(encoding="utf-8"))
+
+    assert len(runner.calls) == 2
+    assert report["agent_execution"] == {
+        "status": "stopped",
+        "stop_reason": "budget_exhausted",
+        "planned_reviews": 4,
+        "completed_reviews": 1,
+        "replay_completed": True,
+    }
+    assert report["metrics"]["decisions"] == 1
+    assert report["metrics"]["orders_submitted"] == 1
+    assert report["metrics"]["fill_count"] == 1
+    assert report["metrics"]["model_cost_usd"] == 1.25
+    assert report["metrics"]["model_cost_complete"] is True
+    assert [item["status"] for item in trace] == ["completed", "budget_exhausted"]
+    assert trace[1]["cost_usd"] == 1.15
+
+
+def test_agent_evaluation_skips_a_turn_below_the_minimum_budget_reserve(tmp_path):
+    runner = HoldRunner()
+    runner.run = lambda _prompt, **kwargs: (
+        runner.calls.append(kwargs["as_of"])
+        or {"response": "Mantener efectivo.", "cost_usd": 0.8, "cost_reported": True}
+    )
+    run_dir = run_agent_evaluation(
+        _scenario(tmp_path), runner=runner, output_root=tmp_path / "runs",
+        run_id="budget-reserve-stop", max_steps=4, every_n_bars=1, warmup_bars=0,
+        max_budget_usd=1.0,
+    )
+    report = read_agent_evaluation(run_dir)
+
+    assert len(runner.calls) == 1
+    assert report["agent_execution"]["status"] == "stopped"
+    assert report["agent_execution"]["stop_reason"] == "budget_reserve"
+    assert report["agent_execution"]["completed_reviews"] == 1
+    assert report["metrics"]["model_cost_usd"] == 0.8
+    assert report["metrics"]["decisions"] == 1
+
+
+def test_codex_evaluation_runs_all_scheduled_reviews_without_a_usd_ceiling(tmp_path):
+    class TokenOnlyRunner:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, _prompt, **kwargs):
+            self.calls.append(kwargs["as_of"])
+            return {
+                "response": "Hold with dated evidence and a clear invalidation condition.",
+                "cost_usd": None,
+                "cost_reported": False,
+                "usage": {
+                    "input_tokens": 100, "cached_input_tokens": 40,
+                    "cache_write_input_tokens": 0, "output_tokens": 20,
+                    "reasoning_output_tokens": 10,
+                },
+            }
+
+    runner = TokenOnlyRunner()
+    run_dir = run_agent_evaluation(
+        _scenario(tmp_path), runner=runner, output_root=tmp_path / "runs",
+        run_id="codex-no-cost-ceiling", model="gpt-6-luna", effort="high",
+        max_steps=4, every_n_bars=1, warmup_bars=0,
+        max_budget_usd=None, min_turn_budget_usd=0.0,
+    )
+    report = read_agent_evaluation(run_dir)
+    trace = json.loads((run_dir / "decision_trace.json").read_text(encoding="utf-8"))
+
+    assert len(runner.calls) == 4
+    assert report["agent_execution"]["status"] == "completed"
+    assert report["agent_execution"]["completed_reviews"] == 4
+    assert report["metrics"]["model_cost_usd"] is None
+    assert report["metrics"]["model_cost_complete"] is False
+    assert report["metrics"]["model_cost_reported_partial_usd"] == 0
+    assert report["metrics"]["model_budget_usd"] is None
+    assert report["metrics"]["model_budget_remaining_usd"] is None
+    assert report["metrics"]["model_budget_overrun_usd"] is None
+    assert report["metrics"]["model_token_usage"] == {
+        "input_tokens": 400, "cached_input_tokens": 160,
+        "cache_write_input_tokens": 0, "output_tokens": 80,
+        "reasoning_output_tokens": 40,
+    }
+    assert all(item["cost_usd"] is None for item in trace)
+    assert all(item["usage"]["input_tokens"] == 100 for item in trace)
+
+
+def test_claude_evaluation_still_requires_a_finite_usd_ceiling(tmp_path):
+    with pytest.raises(SimulationError, match="finite USD cost ceiling"):
+        run_agent_evaluation(
+            _scenario(tmp_path), runner=HoldRunner(), output_root=tmp_path / "runs",
+            run_id="claude-no-cost-ceiling", model="sonnet", effort="medium",
+            max_steps=1, every_n_bars=1, warmup_bars=0,
+            max_budget_usd=None, min_turn_budget_usd=0.0,
+        )
+
+
+def test_codex_sanitized_failure_reason_reaches_evaluator_error(tmp_path):
+    from tradingagents.evaluation.codex_code_runner import CodexRunnerError
+
+    class FailedCodexRunner:
+        def run(self, _prompt, **_kwargs):
+            raise CodexRunnerError("Codex MCP call trade_republic.tr_research_bundle did not complete (status=failed)")
+
+    with pytest.raises(SimulationError, match="tr_research_bundle.*status=failed"):
+        run_agent_evaluation(
+            _scenario(tmp_path), runner=FailedCodexRunner(), output_root=tmp_path / "runs",
+            run_id="codex-sanitized-error", model="gpt-6-luna", effort="high",
+            max_steps=1, every_n_bars=1, warmup_bars=0,
+            max_budget_usd=None, min_turn_budget_usd=0.0,
+        )
+
+
+def test_evaluate_agent_cli_exposes_and_reports_minimum_turn_budget(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    import cli.simulation_commands as commands
+
+    calls = {}
+    report = {
+        "agent_execution": {
+            "status": "stopped", "stop_reason": "budget_reserve",
+            "planned_reviews": 4, "completed_reviews": 1, "replay_completed": True,
+        },
+        "metrics": {
+            "initial_equity": 1000.0, "final_equity": 1000.0, "net_profit": 0.0,
+            "total_return_pct": 0.0, "total_fees": 0.0, "max_drawdown_pct": 0.0,
+            "model_cost_usd": 0.8, "decisions": 1,
+        },
+        "baselines": {"equal_weight_buy_and_hold": {"status": "unavailable"}},
+    }
+
+    def fake_evaluation(scenario, **kwargs):
+        calls["scenario"] = scenario
+        calls.update(kwargs)
+        return tmp_path
+
+    monkeypatch.setattr(commands, "run_agent_evaluation", fake_evaluation)
+    monkeypatch.setattr(commands, "read_agent_evaluation", lambda _run_dir: report)
+    result = CliRunner().invoke(
+        commands.sim_app,
+        ["evaluate-agent", str(_scenario(tmp_path)), "--min-turn-budget-usd", "0.4"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert calls["min_turn_budget_usd"] == 0.4
+    assert "budget_reserve" in result.output
+    assert "1/4" in result.output
+
+
+def test_evaluate_agent_cli_accepts_codex_no_cost_limit_and_formats_unknown_cost(
+    tmp_path, monkeypatch
+):
+    from typer.testing import CliRunner
+
+    import cli.simulation_commands as commands
+
+    calls = {}
+    report = {
+        "agent_execution": {
+            "status": "completed", "stop_reason": None,
+            "planned_reviews": 1, "completed_reviews": 1, "replay_completed": True,
+        },
+        "metrics": {
+            "initial_equity": 1000.0, "final_equity": 1000.0, "net_profit": 0.0,
+            "total_return_pct": 0.0, "total_fees": 0.0, "max_drawdown_pct": 0.0,
+            "model_cost_usd": None, "model_cost_complete": False,
+            "model_budget_usd": None, "decisions": 1,
+        },
+        "baselines": {"equal_weight_buy_and_hold": {"status": "unavailable"}},
+    }
+
+    def fake_evaluation(scenario, **kwargs):
+        calls["scenario"] = scenario
+        calls.update(kwargs)
+        return tmp_path
+
+    monkeypatch.setattr(commands, "run_agent_evaluation", fake_evaluation)
+    monkeypatch.setattr(commands, "read_agent_evaluation", lambda _run_dir: report)
+    result = CliRunner().invoke(
+        commands.sim_app,
+        ["evaluate-agent", str(_scenario(tmp_path)), "--model", "gpt-6-luna",
+         "--effort", "high", "--no-cost-limit"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert calls["model"] == "gpt-6-luna"
+    assert calls["effort"] == "high"
+    assert calls["max_budget_usd"] is None
+    assert "model cost: unknown" in result.output
+    assert "$0.0000" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("model", "flags"),
+    [("sonnet", ["--no-cost-limit"]), ("gpt-6-luna", [])],
+)
+def test_evaluate_agent_cli_requires_explicit_codex_no_cost_limit_pairing(tmp_path, model, flags):
+    from typer.testing import CliRunner
+
+    import cli.simulation_commands as commands
+
+    result = CliRunner().invoke(
+        commands.sim_app,
+        ["evaluate-agent", str(_scenario(tmp_path)), "--model", model, *flags],
+    )
+
+    assert result.exit_code != 0
+    assert "gpt-6-luna" in result.output.lower() or "no-cost-limit" in result.output.lower()
+
+
 def test_evaluator_waits_for_the_configured_warmup_history(tmp_path):
     runner = HoldRunner()
     run_dir = run_agent_evaluation(
         _scenario(tmp_path), runner=runner, output_root=tmp_path / "runs",
         run_id="warmup-test", max_steps=1, every_n_bars=1, warmup_bars=2,
-        max_budget_usd=0.1,
+        max_budget_usd=0.1, min_turn_budget_usd=0.0,
     )
 
     assert runner.calls == ["2026-01-08T00:00:00Z"]
@@ -210,12 +513,19 @@ def test_agent_evaluation_does_not_feed_freeform_prior_responses_to_later_prompt
     run_dir = run_agent_evaluation(
         _scenario(tmp_path), runner=runner, output_root=tmp_path / "runs",
         run_id="decision-memory", max_steps=2, every_n_bars=1, warmup_bars=0,
-        max_budget_usd=0.1,
+        max_budget_usd=0.1, min_turn_budget_usd=0.0,
     )
 
     assert "PRIVATE_RAW_RESPONSE_MARKER" not in runner.prompts[1]
     assert "tr_decision_context" in runner.prompts[1]
     assert "tr_record_decision" in runner.prompts[1]
+    assert "4.000 caracteres" in runner.prompts[0]
+    assert "cantidades enteras" in runner.prompts[0]
+    assert "no añadas campos" in runner.prompts[0]
+    assert "thesis_summary2" in runner.prompts[0]
+    assert "no vacía" in runner.prompts[0]
+    assert "huellas no vacías" in runner.prompts[0]
+    assert "No uses búsqueda web ni accedas a fuentes externas" in runner.prompts[0]
     trace = json.loads((run_dir / "decision_trace.json").read_text(encoding="utf-8"))
     assert len(trace[0]["evaluation_prompt_sha256"]) == 64
 
@@ -318,7 +628,7 @@ def test_agent_evaluation_annualizes_risk_metrics_from_data_provenance(
     run_dir = run_agent_evaluation(
         scenario_path, runner=runner, output_root=tmp_path / "runs",
         run_id=f"interval-aware-{interval}", max_steps=1, every_n_bars=1, warmup_bars=0,
-        max_budget_usd=0.1,
+        max_budget_usd=0.1, min_turn_budget_usd=0.0,
     )
     report = read_agent_evaluation(run_dir)
 
@@ -332,7 +642,7 @@ def test_agent_evaluation_withholds_annualization_for_missing_metadata_and_short
     run_dir = run_agent_evaluation(
         _scenario(tmp_path), runner=HoldRunner(), output_root=tmp_path / "runs",
         run_id="unknown-frequency", max_steps=1, every_n_bars=1, warmup_bars=0,
-        max_budget_usd=0.1,
+        max_budget_usd=0.1, min_turn_budget_usd=0.0,
     )
     metrics = read_agent_evaluation(run_dir)["metrics"]
 
@@ -373,7 +683,7 @@ def test_agent_evaluation_withholds_annualization_for_mixed_intervals(tmp_path):
     run_dir = run_agent_evaluation(
         scenario_path, runner=HoldRunner(), output_root=tmp_path / "runs",
         run_id="mixed-frequency", max_steps=1, every_n_bars=1, warmup_bars=0,
-        max_budget_usd=0.1,
+        max_budget_usd=0.1, min_turn_budget_usd=0.0,
     )
     metrics = read_agent_evaluation(run_dir)["metrics"]
 

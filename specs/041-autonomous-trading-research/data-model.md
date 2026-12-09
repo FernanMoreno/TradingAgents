@@ -68,7 +68,7 @@
 - `as_of`: Decision timestamp; historical readers exclude later records.
 - `instruments`: Resolved ISIN/exchange references considered or selected.
 - `action`: `buy`, `sell`, `hold`, or `no_candidate` as proposed by the agent.
-- `thesis_summary`: Bounded summary of rationale, horizon, catalyst, and invalidation conditions.
+- `thesis_summary`: Bounded summary of rationale, horizon, catalyst, and invalidation conditions (maximum 4,000 characters).
 - `invalidation_conditions`: Up to ten bounded, observable conditions that would invalidate the thesis.
 - `evidence_refs`: Source URLs or immutable research fingerprints with publication/observation time; no full article body.
 - `order_refs`: Exact order IDs and their last broker/evaluator-observed status.

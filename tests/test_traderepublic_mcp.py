@@ -1,6 +1,9 @@
 import asyncio
 import json
 
+import pytest
+from mcp.server.fastmcp.exceptions import ToolError
+
 from tradingagents.dataflows.traderepublic_market_data import SUPPORTED_INDICATORS
 from tradingagents.traderepublic_mcp_server import create_server
 
@@ -160,6 +163,111 @@ def test_mcp_runs_blocking_service_methods_outside_the_async_tool_loop():
         assert "executed_off_loop" in str(news)
 
     asyncio.run(scenario())
+
+
+def test_search_mcp_schema_lists_supported_asset_filters_and_etf_mapping():
+    server = create_server(StubService())
+
+    async def inspect():
+        tools = {tool.name: tool for tool in await server.list_tools()}
+        search = tools["tr_search"]
+        asset_type = search.inputSchema["properties"]["asset_type"]
+        assert asset_type["enum"] == ["stock", "fund", "derivative", "crypto", "bond"]
+        assert "ETF" in search.description
+        assert "fund" in search.description
+
+    asyncio.run(inspect())
+
+
+def test_decision_record_schema_and_description_expose_summary_bound():
+    server = create_server(StubService())
+
+    async def inspect():
+        tools = {tool.name: tool for tool in await server.list_tools()}
+        record = tools["tr_record_decision"]
+        summary = record.inputSchema["$defs"]["DecisionRecordInput"]["properties"]["thesis_summary"]
+        assert summary["maxLength"] == 4000
+        assert "4,000" in record.description or "4000" in record.description
+        assert "non-empty" in record.description
+        assert "non-empty fingerprint" in record.description
+
+    asyncio.run(inspect())
+
+
+def test_mcp_record_decision_joins_known_summary_continuation():
+    service = StubService()
+    recorded = {}
+
+    def capture_record(record):
+        recorded.update(record)
+        return {"recorded": True, "decision_id": record["decision_id"]}
+
+    service.record_decision = capture_record
+    server = create_server(service)
+
+    async def call():
+        return await server.call_tool("tr_record_decision", {
+            "record": {
+                "decision_id": "continued-mcp-record",
+                "instruments": [],
+                "action": "hold",
+                "thesis_summary": "Primary thesis.",
+                "thesis_summary2": "Continuation of thesis.",
+                "invalidation_conditions": [],
+                "evidence_refs": [],
+                "order_refs": [],
+                "outcome": "not_applicable",
+            },
+        })
+
+    result = asyncio.run(call())
+    assert result[1]["recorded"] is True
+    assert recorded["thesis_summary"] == "Primary thesis.\nContinuation of thesis."
+    assert "thesis_summary2" not in recorded
+
+
+def test_order_tools_publish_positive_whole_unit_quantity_contract():
+    server = create_server(StubService())
+
+    async def inspect():
+        tools = {tool.name: tool for tool in await server.list_tools()}
+        for name in ("tr_preview_order", "tr_request_order"):
+            quantity = tools[name].inputSchema["properties"]["quantity"]
+            assert quantity["type"] == "integer"
+            assert quantity["minimum"] == 1
+            assert "whole number of instrument units" in quantity["description"]
+
+    asyncio.run(inspect())
+
+
+def test_order_tools_reject_boolean_and_fractional_quantities_at_runtime():
+    service = StubService()
+    calls = []
+
+    def record_order(**kwargs):
+        calls.append(kwargs)
+        return {"received_quantity": kwargs["quantity"]}
+
+    service.preview_order = record_order
+    service.request_order = record_order
+    server = create_server(service)
+
+    async def inspect():
+        for name in ("tr_preview_order", "tr_request_order"):
+            for quantity in (True, 1.5):
+                with pytest.raises(ToolError):
+                    await server.call_tool(name, {
+                        "isin": "DE0007164600", "side": "buy", "quantity": quantity,
+                    })
+        assert calls == []
+        for name in ("tr_preview_order", "tr_request_order"):
+            result = await server.call_tool(name, {
+                "isin": "DE0007164600", "side": "buy", "quantity": 1.0,
+            })
+            assert result[1]["received_quantity"] == 1
+            assert type(result[1]["received_quantity"]) is int
+
+    asyncio.run(inspect())
 
 
 def test_analyze_tool_description_lists_supported_indicator_names():

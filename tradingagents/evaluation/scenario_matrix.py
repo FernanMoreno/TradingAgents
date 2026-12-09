@@ -23,8 +23,12 @@ from tradingagents.simulation.scenario import SimulationError, load_scenario
 _MATRIX_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 _RUN_ID = _MATRIX_ID
 _ROOT_KEYS = {"schema_version", "matrix_id", "total_budget_usd", "agent", "runs"}
-_AGENT_KEYS = {"model", "effort", "max_steps", "every_n_bars", "warmup_bars"}
+_AGENT_KEYS = {
+    "model", "effort", "max_steps", "every_n_bars", "warmup_bars", "min_turn_budget_usd",
+}
+_REQUIRED_AGENT_KEYS = {"model", "effort", "max_steps", "every_n_bars", "warmup_bars"}
 _RUN_KEYS = {"run_id", "scenario", "role", "start_date", "end_date"}
+_DEFAULT_MIN_TURN_BUDGET_USD = 0.25
 
 
 @dataclass(frozen=True)
@@ -89,6 +93,15 @@ def _budget(value: Any, field: str) -> float:
     return result
 
 
+def _minimum_turn_budget(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SimulationError(f"{field} must be finite and non-negative")
+    result = float(value)
+    if not math.isfinite(result) or result < 0:
+        raise SimulationError(f"{field} must be finite and non-negative")
+    return result
+
+
 def load_scenario_matrix(path: str | Path) -> ScenarioMatrix:
     """Validate a local matrix manifest and every scenario it references."""
     manifest_path = Path(path).expanduser().resolve()
@@ -107,7 +120,7 @@ def load_scenario_matrix(path: str | Path) -> ScenarioMatrix:
     total_budget = _budget(manifest["total_budget_usd"], "total_budget_usd")
 
     agent = _object(manifest["agent"], "agent")
-    _validate_keys(agent, _AGENT_KEYS, _AGENT_KEYS, "agent")
+    _validate_keys(agent, _AGENT_KEYS, _REQUIRED_AGENT_KEYS, "agent")
     if not isinstance(agent["model"], str) or agent["model"] not in {"sonnet", "opus", "haiku"}:
         raise SimulationError("agent.model must be sonnet, opus, or haiku")
     if not isinstance(agent["effort"], str) or agent["effort"] not in {
@@ -122,6 +135,10 @@ def load_scenario_matrix(path: str | Path) -> ScenarioMatrix:
         number = agent[field]
         if type(number) is not int or not minimum <= number <= maximum:
             raise SimulationError(f"agent.{field} must be an integer between {minimum} and {maximum}")
+    agent["min_turn_budget_usd"] = _minimum_turn_budget(
+        agent.get("min_turn_budget_usd", _DEFAULT_MIN_TURN_BUDGET_USD),
+        "agent.min_turn_budget_usd",
+    )
 
     raw_runs = manifest["runs"]
     if not isinstance(raw_runs, list) or len(raw_runs) < 3:
@@ -333,6 +350,7 @@ def run_scenario_matrix(
                     every_n_bars=agent["every_n_bars"],
                     warmup_bars=agent["warmup_bars"],
                     max_budget_usd=remaining,
+                    min_turn_budget_usd=agent["min_turn_budget_usd"],
                     start_date=run.start_date,
                     end_date=run.end_date,
                 )
@@ -358,7 +376,10 @@ def run_scenario_matrix(
                 })
                 continue
 
-            model_cost = run_report.get("metrics", {}).get("model_cost_usd", 0.0)
+            run_metrics = run_report.get("metrics", {})
+            model_cost = run_metrics.get("model_cost_usd")
+            if model_cost is None:
+                model_cost = run_metrics.get("model_cost_reported_partial_usd")
             if (isinstance(model_cost, bool) or not isinstance(model_cost, (int, float))
                     or not math.isfinite(float(model_cost)) or model_cost < 0):
                 raise SimulationError(f"matrix run {run.run_id} reported invalid model cost")
@@ -393,6 +414,7 @@ def run_scenario_matrix(
                 "benchmark": run_report.get("baselines", {}).get("equal_weight_buy_and_hold"),
                 "model_cost_usd": model_cost,
                 "model_cost_complete": cost_complete,
+                "agent_execution": run_report.get("agent_execution"),
                 "comparability": comparison,
                 "market_conditions": _market_conditions(run_report),
             })

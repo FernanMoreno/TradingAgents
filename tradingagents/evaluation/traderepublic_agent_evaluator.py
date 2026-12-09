@@ -23,6 +23,14 @@ from tradingagents.simulation.scenario import Candle, Scenario, SimulationError,
 
 _BPS = Decimal("10000")
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
+_DEFAULT_MIN_TURN_BUDGET_USD = 0.25
+_TOKEN_FIELDS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+)
 
 
 def _out(value: Any) -> Any:
@@ -222,7 +230,7 @@ def _benchmark(
 
 def _metrics(portfolio: list[dict[str, Any]], *, initial_equity: Decimal,
              state: dict[str, Any], fills: list[dict[str, Any]], totals: dict[str, Decimal],
-             decision_trace: list[dict[str, Any]], max_budget_usd: float,
+             decision_trace: list[dict[str, Any]], max_budget_usd: float | None,
              periods_per_year: float | None, annualization_description: str,
              annualization_reason: str | None) -> dict[str, Any]:
     series = portfolio[1:]
@@ -265,7 +273,16 @@ def _metrics(portfolio: list[dict[str, Any]], *, initial_equity: Decimal,
     total_cost = decision_trace
     reported_costs = [row["cost_usd"] for row in total_cost if row.get("cost_usd") is not None]
     cost_complete = all(row.get("cost_reported") for row in total_cost)
-    model_cost = sum(reported_costs)
+    partial_model_cost = sum(reported_costs)
+    model_cost = partial_model_cost if cost_complete else None
+    partial_usage = dict.fromkeys(_TOKEN_FIELDS, 0)
+    usage_rows = [row.get("usage") for row in total_cost]
+    usage_complete = all(isinstance(item, dict) for item in usage_rows)
+    for usage in usage_rows:
+        if isinstance(usage, dict):
+            for field in _TOKEN_FIELDS:
+                partial_usage[field] += usage[field]
+    model_usage = partial_usage if usage_complete else None
     return {
         "initial_equity": _money(initial_equity),
         "final_equity": _money(final_equity),
@@ -295,11 +312,23 @@ def _metrics(portfolio: list[dict[str, Any]], *, initial_equity: Decimal,
         "orders_submitted": len(state["orders"]),
         "filled_orders": len({fill["order_id"] for fill in fills}),
         "fill_count": len(fills),
-        "decisions": len(decision_trace),
+        "decisions": sum(
+            row.get("status", "completed") == "completed" for row in decision_trace
+        ),
+        "model_turns_attempted": len(decision_trace),
         "model_cost_usd": model_cost,
         "model_cost_complete": cost_complete,
+        "model_cost_reported_partial_usd": partial_model_cost,
+        "model_token_usage": model_usage,
+        "model_token_usage_complete": usage_complete,
+        "model_token_usage_reported_partial": partial_usage,
         "model_budget_usd": max_budget_usd,
-        "model_budget_remaining_usd": max(0.0, max_budget_usd - model_cost),
+        "model_budget_remaining_usd": (
+            max(0.0, max_budget_usd - partial_model_cost) if max_budget_usd is not None else None
+        ),
+        "model_budget_overrun_usd": (
+            max(0.0, partial_model_cost - max_budget_usd) if max_budget_usd is not None else None
+        ),
         "ending_cash": state["cash"],
         "ending_positions": dict(sorted(state["positions"].items())),
         "open_orders_at_end": sum(order["status"] in {"open", "partially_filled"}
@@ -331,11 +360,17 @@ def _prompt(
         "Compara la tesis alcista y bajista, escenarios, horizonte, catalizador e invalidación observable. "
         "Calcula exposición y efectivo desde la cuenta y considera órdenes abiertas, costes y el riesgo de "
         "concentración. Mantén efectivo si la evidencia no justifica una operación. Si operas, previsualiza "
-        "la orden exacta y después verifica su estado y el saldo. No supongas datos que no devuelvan las "
-        "herramientas; señala lagunas. Antes de razonar, llama tr_decision_context con los ISIN candidatos "
+        "la orden exacta y después verifica su estado y el saldo. Las órdenes usan cantidades enteras "
+        "positivas de unidades; no uses fracciones. No supongas datos que no devuelvan las "
+        "herramientas; señala lagunas. No uses búsqueda web ni accedas a fuentes externas: estás evaluando "
+        "una fecha histórica y eso introduciría información futura. Si el MCP no tiene noticias fechadas, "
+        "marca la cobertura como desconocida y continúa. Antes de razonar, llama tr_decision_context con los ISIN candidatos "
         "para consultar el estado actual y el historial estructurado disponible. El estado actual y el "
         "mandato configurado prevalecen sobre cualquier tesis anterior. Después registra una síntesis "
-        "acotada con tr_record_decision; el servidor fija fecha y procedencia. No copies respuestas "
+        "acotada con tr_record_decision: escribe una thesis_summary no vacía de hasta 4.000 caracteres. "
+        "Usa solo los campos del esquema, no añadas campos extra, no la dividas ni añadas thesis_summary2. Incluye "
+        "evidence_refs solo cuando copies huellas no vacías devueltas por una MCP; si no tienes ninguna, "
+        "deja esa lista vacía. El servidor fija fecha y procedencia. No copies respuestas "
         "anteriores ni artículos enteros a ese registro. Devuelve una conclusión breve y auditable.\n\n"
         f"Universo configurado: {', '.join(sorted(scenario.instruments))}. "
         f"Revisión {step_number} de {step_count}."
@@ -354,13 +389,18 @@ def run_agent_evaluation(
     max_steps: int = 10,
     every_n_bars: int = 5,
     warmup_bars: int = 220,
-    max_budget_usd: float = 2.0,
+    max_budget_usd: float | None = 2.0,
+    min_turn_budget_usd: float = _DEFAULT_MIN_TURN_BUDGET_USD,
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> Path:
     """Evaluate investment decisions over an advancing, portfolio-carrying replay."""
-    if model not in {"sonnet", "opus", "haiku"}:
-        raise SimulationError("model must be sonnet, opus, or haiku")
+    if model not in {"sonnet", "opus", "haiku", "gpt-6-luna"}:
+        raise SimulationError("model must be sonnet, opus, haiku, or gpt-6-luna")
+    if model == "gpt-6-luna" and max_budget_usd is not None:
+        raise SimulationError("gpt-6-luna requires max_budget_usd=None because Codex reports no USD cost")
+    if model != "gpt-6-luna" and max_budget_usd is None:
+        raise SimulationError("a finite USD cost ceiling is required for Claude models")
     if effort not in {"low", "medium", "high", "xhigh", "max"}:
         raise SimulationError("effort must be low, medium, high, xhigh, or max")
     if type(max_steps) is not int or not 1 <= max_steps <= 1000:
@@ -369,8 +409,13 @@ def run_agent_evaluation(
         raise SimulationError("every_n_bars must be an integer between 1 and 1000")
     if type(warmup_bars) is not int or not 0 <= warmup_bars <= 10000:
         raise SimulationError("warmup_bars must be an integer between 0 and 10000")
-    if isinstance(max_budget_usd, bool) or not math.isfinite(max_budget_usd) or max_budget_usd <= 0:
+    if max_budget_usd is not None and (
+        isinstance(max_budget_usd, bool) or not math.isfinite(max_budget_usd) or max_budget_usd <= 0
+    ):
         raise SimulationError("max_budget_usd must be finite and positive")
+    if (isinstance(min_turn_budget_usd, bool) or not math.isfinite(min_turn_budget_usd)
+            or min_turn_budget_usd < 0):
+        raise SimulationError("min_turn_budget_usd must be finite and non-negative")
     scenario = load_scenario(scenario_path)
     start_cutoff = _parse_cutoff(start_date, "start_date")
     end_cutoff = _parse_cutoff(end_date, "end_date")
@@ -394,9 +439,14 @@ def run_agent_evaluation(
             "use more history or reduce warmup_bars"
         )
     if runner is None:
-        from tradingagents.evaluation.claude_code_runner import ClaudeCodeRunner
+        if model == "gpt-6-luna":
+            from tradingagents.evaluation.codex_code_runner import CodexCodeRunner
 
-        runner = ClaudeCodeRunner()
+            runner = CodexCodeRunner()
+        else:
+            from tradingagents.evaluation.claude_code_runner import ClaudeCodeRunner
+
+            runner = ClaudeCodeRunner()
 
     state: dict[str, Any] = {
         "cash": _money(scenario.initial_cash),
@@ -423,6 +473,8 @@ def run_agent_evaluation(
     decision_by_time = set(decision_dates)
     cumulative_cost = 0.0
     budget_stopped = False
+    budget_stop_reason: str | None = None
+    completed_decisions = 0
     with tempfile.TemporaryDirectory(prefix="tr-agent-eval-") as temporary_root:
         root = Path(temporary_root)
         _event(events, "START", "evaluation_started", fingerprint=scenario.fingerprint,
@@ -461,9 +513,22 @@ def run_agent_evaluation(
                    cash=row["cash"], positions=row["positions"])
             if when not in decision_by_time or budget_stopped:
                 continue
-            if cumulative_cost >= max_budget_usd:
+            remaining_budget = max_budget_usd - cumulative_cost if max_budget_usd is not None else None
+            if remaining_budget is not None and remaining_budget <= 0:
                 budget_stopped = True
+                budget_stop_reason = "budget_exhausted"
                 _event(events, timestamp, "agent_budget_exhausted", spent_usd=cumulative_cost)
+                continue
+            if remaining_budget is not None and remaining_budget < min_turn_budget_usd:
+                budget_stopped = True
+                budget_stop_reason = "budget_reserve"
+                _event(
+                    events,
+                    timestamp,
+                    "agent_budget_reserve_reached",
+                    remaining_usd=remaining_budget,
+                    minimum_turn_budget_usd=min_turn_budget_usd,
+                )
                 continue
             order_log = root / f"orders-{len(decision_trace) + 1:04d}.json"
             decision_journal = root / "decision-journal.json"
@@ -487,21 +552,44 @@ def run_agent_evaluation(
                     workdir=step_dir,
                     model=model,
                     effort=effort,
-                    max_budget_usd=max_budget_usd - cumulative_cost,
+                    max_budget_usd=remaining_budget,
                 )
             except Exception as exc:
-                raise SimulationError(f"agent runner failed ({type(exc).__name__}) at {timestamp}") from None
+                is_sanitized_runner_error = (
+                    exc.__class__.__module__ == "tradingagents.evaluation.codex_code_runner"
+                    and exc.__class__.__name__ == "CodexRunnerError"
+                ) or (
+                    exc.__class__.__module__ == "tradingagents.evaluation.claude_code_runner"
+                    and exc.__class__.__name__ == "ClaudeRunnerError"
+                )
+                detail = str(exc) if is_sanitized_runner_error else type(exc).__name__
+                raise SimulationError(f"agent runner failed ({detail}) at {timestamp}") from None
             elapsed = float(result.get("duration_seconds", time.monotonic() - started))
+            turn_status = result.get("turn_status", "completed")
+            if turn_status not in {"completed", "budget_exhausted"}:
+                raise SimulationError("agent runner returned an invalid turn_status")
             reported_cost = result.get("cost_usd")
             if reported_cost is not None and (
                 isinstance(reported_cost, bool) or not isinstance(reported_cost, (int, float))
                 or not math.isfinite(reported_cost) or reported_cost < 0
             ):
                 raise SimulationError("agent runner returned an invalid cost_usd")
-            cost_complete = bool(result.get("cost_reported", reported_cost is not None))
+            cost_complete = bool(result.get("cost_reported", reported_cost is not None)) and reported_cost is not None
             if reported_cost is not None:
                 cumulative_cost += float(reported_cost)
+            raw_usage = result.get("usage")
+            usage: dict[str, int] | None = None
+            if raw_usage is not None:
+                if not isinstance(raw_usage, dict):
+                    raise SimulationError("agent runner returned invalid token usage")
+                usage = {}
+                for field in _TOKEN_FIELDS:
+                    count = raw_usage.get(field, 0)
+                    if type(count) is not int or count < 0:
+                        raise SimulationError("agent runner returned invalid token usage")
+                    usage[field] = count
             trace = {
+                "status": turn_status,
                 "timestamp": timestamp,
                 "model": result.get("model", model),
                 "provider_model_id": result.get("provider_model_id"),
@@ -509,13 +597,22 @@ def run_agent_evaluation(
                 "duration_seconds": elapsed,
                 "cost_usd": reported_cost,
                 "cost_reported": cost_complete,
+                "usage": usage,
                 "response": str(result.get("response", "")),
                 "evaluation_prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
                 "tool_calls": result.get("tool_calls", []),
             }
             decision_trace.append(trace)
-            _event(events, timestamp, "agent_decision", step=len(decision_trace),
-                   cost_usd=reported_cost, tool_count=len(trace["tool_calls"]))
+            if turn_status == "completed":
+                completed_decisions += 1
+                _event(events, timestamp, "agent_decision", step=completed_decisions,
+                       cost_usd=reported_cost, tool_count=len(trace["tool_calls"]))
+            else:
+                budget_stopped = True
+                budget_stop_reason = "budget_exhausted"
+                _event(events, timestamp, "agent_turn_budget_exhausted",
+                       cost_usd=reported_cost, cost_reported=cost_complete,
+                       tool_count=len(trace["tool_calls"]))
             if order_log.is_file():
                 try:
                     submitted = json.loads(order_log.read_text(encoding="utf-8"))
@@ -538,11 +635,15 @@ def run_agent_evaluation(
                     _event(events, timestamp, "order_submitted", order_id=item["order_id"],
                            symbol=item["symbol"], side=item["side"], quantity=item["quantity"],
                            order_type=item["order_type"])
-            if not cost_complete:
+            if not cost_complete and max_budget_usd is not None:
                 budget_stopped = True
+                if budget_stop_reason is None:
+                    budget_stop_reason = "model_cost_unknown"
                 _event(events, timestamp, "agent_budget_unknown", reason="model_cost_not_reported")
-            elif cumulative_cost > max_budget_usd + 0.000001:
+            elif max_budget_usd is not None and cumulative_cost > max_budget_usd + 0.000001:
                 budget_stopped = True
+                if budget_stop_reason is None:
+                    budget_stop_reason = "budget_exceeded"
                 _event(events, timestamp, "agent_budget_exceeded", spent_usd=cumulative_cost)
 
     last_timestamp = _utc(timeline[-1])
@@ -593,7 +694,8 @@ def run_agent_evaluation(
     })
     versioned_model_ids = [
         item for item in provider_model_ids
-        if item.lower() not in {"sonnet", "opus", "haiku"} and any(character.isdigit() for character in item)
+        if item.lower() not in {"sonnet", "opus", "haiku", "gpt-6-luna"}
+        and any(character.isdigit() for character in item)
     ]
     exact_revision = versioned_model_ids[0] if len(versioned_model_ids) == 1 else None
     cost_model = {
@@ -644,13 +746,23 @@ def run_agent_evaluation(
                   "exact_revision": exact_revision,
                   "max_steps": max_steps,
                   "every_n_bars": every_n_bars, "warmup_bars": warmup_bars,
-                  "max_budget_usd": max_budget_usd},
+                  "max_budget_usd": max_budget_usd,
+                  "min_turn_budget_usd": min_turn_budget_usd},
+        "agent_execution": {
+            "status": "stopped" if budget_stopped else "completed",
+            "stop_reason": budget_stop_reason,
+            "planned_reviews": len(decision_dates),
+            "completed_reviews": completed_decisions,
+            "replay_completed": True,
+        },
         "fill_model": scenario.fill_model,
         "execution_boundary": {
             "live_broker_used": False,
             "network_used_during_replay": False,
             "live_credentials_passed_to_runner": False,
             "agent_builtin_tools_enabled": False,
+            "codex_code_mode_mcp_orchestration_enabled": model == "gpt-6-luna",
+            "agent_direct_shell_enabled": False,
             "only_mcp_server": "local scenario-backed trade_republic",
         },
         "replay_assumptions": {

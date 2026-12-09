@@ -105,15 +105,26 @@ The standalone neutral MCP can still be used for a single scenario snapshot. `ev
 
 ## Chronological agent evaluation
 
-`tradingagents sim evaluate-agent` currently replays Claude decisions through the same sixteen Trade Republic MCP tools while an external evaluator advances the account through local candles. The default 220-bar warm-up gives 200-session indicators time to populate in short scenarios. When the scenario already has a long pre-evaluation history, set `--warmup-bars 0` and choose `--start-date` to keep that earlier history available to the tools without delaying the first portfolio decision. Defaults are Sonnet, medium effort, five bars per review, ten reviews, 220 warm-up bars, and a $2 total model budget:
+`tradingagents sim evaluate-agent` replays agent decisions through the same sixteen Trade Republic MCP tools while an external evaluator advances the account through local candles. The default 220-bar warm-up gives 200-session indicators time to populate in short scenarios. When the scenario already has a long pre-evaluation history, set `--warmup-bars 0` and choose `--start-date` to keep that earlier history available to the tools without delaying the first portfolio decision. Defaults are Sonnet, medium effort, five bars per review, ten reviews, 220 warm-up bars, a $2 total Claude model budget, and a $0.25 minimum reserve before starting another review:
 
 ```bash
 tradingagents sim evaluate-agent path/to/scenario.json \
   --model sonnet --effort medium --warmup-bars 220 --every-n-bars 5 --max-steps 10 \
-  --max-budget-usd 2 --run-id sonnet-medium-pilot
+  --max-budget-usd 2 --min-turn-budget-usd 0.25 --run-id sonnet-medium-pilot
 ```
 
-The runner uses Claude Code's strict MCP config with only the local `trade_republic` server. It disables built-in tools, removes Trade Republic/Alpaca session variables from the child process, and sets a remaining per-call cost cap. No live broker, filesystem, browser, or network research tool is available to the agent. Its MCP responses do not disclose the simulation label. The evaluator's private clock is applied inside the service; an attempted later `company_context` date is clamped back to the current review.
+The Claude runner uses Claude Code's strict MCP config with only the local `trade_republic` server. It disables built-in tools, removes Trade Republic/Alpaca session variables from the child process, and passes the remaining total budget as the turn's cost limit. The Codex runner uses an ephemeral Codex CLI session with only the scenario-backed MCP allowlist. It enables Code Mode as Codex's MCP orchestrator but disables direct shell/execution, browser/search, image, app, plugin, and memory features. It removes broker and API-key environment variables and does not persist session files. Non-action reasoning and to-do JSONL items are discarded; unsupported tool/action events still fail closed. No live broker or network research tool is available to either agent. MCP responses do not disclose the simulation label. The evaluator's private clock is applied inside the service; an attempted later `company_context` date is clamped back to the current review.
+
+For GPT-6 Luna at high reasoning effort, pass `--no-cost-limit` to remove the evaluator's USD ceiling for that single run:
+
+```bash
+tradingagents sim evaluate-agent path/to/scenario.json \
+  --model gpt-6-luna --effort high --warmup-bars 0 --every-n-bars 50 \
+  --max-steps 13 --start-date 2024-06-03 --end-date 2026-12-04 \
+  --no-cost-limit --run-id gpt-6-luna-high-2024-2026-write-enabled
+```
+
+Codex reports token counts but does not return a USD charge for this subscription session. The report therefore records `model_cost_usd: null` and `model_cost_complete: false`, rather than treating unknown cost as zero, and aggregates input, cached-input, output, and reasoning tokens when Codex supplies them. The no-cost-limit flag removes only the application's USD ceiling; provider quotas, rate limits, context limits, per-turn timeout, and the explicit review count/date window remain active. Claude runs still require a finite dollar ceiling, and scenario matrices retain their aggregate dollar budget.
 
 FreeHand is not used by this runner. Its unrestricted shell can access the host's files, environment, and network, so it is incompatible with a process that may have Trade Republic session credentials. A disposable research VM could be evaluated separately, but the live operator remains on the restricted MCP allowlist. See the [FreeHand security notes](https://github.com/microsoft/FreeHand#security).
 
@@ -123,9 +134,11 @@ Both `tr_candles` and `tr_analyze` accept `1d`, `5d`, `1m`, `3m`, `1y`, `5y`, or
 
 The scenario's optional `research.items` can provide dated local evidence. Supported kinds are `news`, `filing`, `fundamental`, `macro`, and `coverage_gap`. For historical steps, only `vintage: "point_in_time"` records whose publication/observation **and** retrieval timestamps are at or before the review date are shown. `current_snapshot`, `unknown` vintage, undated, or later-retrieved records are withheld. News text is returned as untrusted evidence. Current company profiles are explicitly withheld. Empty results mean coverage is unknown, not that no news existed.
 
-Each accepted order is staged with no same-candle fill. The evaluator applies the scenario's next-candle market/limit fill rules, participation cap, commission, spread and slippage, and carries cash, positions, average costs, pending orders, and order history forward. At the end it writes `report.json`, `decision_trace.json`, `events.jsonl`, `fills.csv`, and `portfolio.csv`. The report includes net return, fees, turnover, exposure, drawdown, annualized risk metrics when enough observations exist, model cost, cash baseline, and an equal-weight buy-and-hold baseline with the same configured transaction costs.
+Each accepted order is staged with no same-candle fill. The evaluator applies the scenario's next-candle market/limit fill rules, participation cap, commission, spread and slippage, and carries cash, positions, average costs, pending orders, and order history forward. At the end it writes `report.json`, `decision_trace.json`, `events.jsonl`, `fills.csv`, and `portfolio.csv`. The report includes net return, fees, turnover, exposure, drawdown, annualized risk metrics when enough observations exist, model cost completeness and token usage, cash baseline, and an equal-weight buy-and-hold baseline with the same configured transaction costs.
 
-Use a sufficiently long scenario with trustworthy dates, corporate-action handling, and point-in-time news/filing fixtures. Small synthetic examples are for wiring checks only. The model's reported spend must be available to enforce the total cap; if a runner returns no cost, the evaluator stops making further calls. A higher historical return than a baseline does not establish future profitability.
+Use a sufficiently long scenario with trustworthy dates, corporate-action handling, and point-in-time news/filing fixtures. Small synthetic examples are for wiring checks only. `--min-turn-budget-usd` prevents starting another review when the remaining budget is below the reserve; the historical replay still completes and the report marks the agent as stopped. If Claude Code returns its structured `error_max_budget_usd`, the evaluator retains the known spend and any validated simulated orders from that turn, then stops further model calls. The provider can report a cost above the requested ceiling; `model_budget_overrun_usd` exposes any such overrun. If a failed turn omits its cost, the report marks model cost incomplete and a scenario matrix will not assume that aggregate budget is available. These limits prevent lost reports, but the per-turn reserve is an estimate rather than a guarantee of exact provider cost. A higher historical return than a baseline does not establish future profitability.
+
+Scenario-matrix manifests accept optional `agent.min_turn_budget_usd`, also defaulting to `$0.25`; set it to `0` when the matrix is intentionally testing very small per-turn costs. Each run report records its agent stop state, while the matrix still accounts only for reported costs toward its shared total budget.
 
 ### Earlier single-snapshot wiring check (2026-12-08)
 
@@ -148,9 +161,51 @@ These runs used the private local scenario with €10,000 cash, no starting posi
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `sonnet-medium-2024-2026-range-fix-20261208` | 2024-06-03–2026-12-04 / 13 | 3 / 1 | −1.617% | 0.000% | +29.4479% | 5.6983% | $1.4658 |
 | `sonnet-medium-memory-2024-2025-20261208` | 2024-06-03–2025-03-31 / 5 | 1 / 0 | 0.000% | 0.000% | +6.9584% | 0.0000% | $0.7393 |
+| `sonnet-medium-budget-recovery-20261208` | 2024-06-03–2026-12-04 / 10 of 13 (reserve stop) | 1 / 0 | 0.000% | 0.000% | +29.4479% | 0.0000% | $1.8612 |
 
 The first pilot predates the carry-forward memory fix. It bought four SAP shares once; its two earlier limit orders expired without fills. After fees and modeled spread/slippage it ended at €9,838.30, while equal-weight buy-and-hold ended at €12,944.79. The second pilot verifies the continuity change: later prompts received earlier model responses, and Sonnet checked the prior SAP limit order and its invalidation context. That one order expired without a fill, so the account ended at €10,000. These results show the memory path works; they do not show improved returns.
 
+The budget-recovery run requested 13 reviews with a $2.00 total cap and $0.25 per-turn reserve. It completed 10 reviews, stopped before the 11th with $0.1388 remaining, and wrote the full replay report instead of failing and discarding progress. It recorded one unfilled SAP buy, canceled at the end of the data, and no fills; the account remained at €10,000 while equal-weight buy-and-hold returned 29.4479%. Reported model cost was $1.8612 with no overrun. This validates the budget-stop path; the final three reviews were not run, and the result does not assess strategy profitability.
+
+### GPT-6 Luna high, no application dollar ceiling (2026-12-09)
+
+The corrected run used the same €10,000 account, SAP/ASML universe, 2024-06-03–2026-12-04 window, and 13 reviews spaced 50 daily bars apart. Codex completed all 13 reviews. The account ended at €10,008.33 (+0.0833%) with €8,773.33 cash and one ASML share. Three submitted orders filled: buy five SAP shares on 2024-08-13, sell those five on 2025-12-29, and buy one ASML share on 2026-05-21. It paid €4.63 in modeled fees and reached a 5.5806% maximum drawdown. No order remained open.
+
+| Run | Window / reviews | Orders / fills | Agent return | Cash baseline | Equal-weight SAP/ASML | Max drawdown | Model cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `gpt-6-luna-high-2024-2026-write-enabled` | 2024-06-03–2026-12-04 / 13 | 3 / 3 | +0.0833% | 0.0000% | +29.4479% | 5.5806% | Unknown |
+
+The run made €8.33 over the cash baseline but finished €2,936.46 below the equal-weight buy-and-hold result, a 29.3646 percentage-point return gap. This experiment therefore produced a small nominal gain, but it did not outperform the passive benchmark. Codex reported 3,332,731 input tokens (2,810,880 cached), 50,743 output tokens, and 17,172 reasoning tokens; the CLI did not report a USD charge, so model cost remains unknown rather than zero. The simulator had no point-in-time news, filing, fundamental, or macro fixtures (`research_fixtures.count = 0`) and no live web access.
+
+The trace contains 227 MCP calls: 224 completed and three failed. All three failures were `tr_record_decision` journal writes (reviews 3, 8, and 11); all order preview/request calls completed and all three submitted orders filled. The trace stores only a hash and result length for MCP results, so it does not preserve the error payload needed to identify why those three journal writes failed. The runner reported no provider model revision, so the exact deployed revision is also unavailable. These results cover only two technology stocks, sparse review dates, adjusted Yahoo Finance candles, and the simulator's simplified fill/cost assumptions; they do not establish future returns.
+
+Report: `/home/felni/.tradingagents/simulation-runs/gpt-6-luna-high-2024-2026-write-enabled/report.json`. The 13 successful decision records were 10 holds, two buys, and one sell, so most capital remained in cash while the benchmark stayed invested in both favorites.
+
 Both pilots reviewed only every 50 daily bars, roughly every two to three months, and saw only two technology stocks. They demonstrate that the agent can inspect multi-year indicators and dated local fixtures, manage an isolated order book, and retain prior thesis text. They are too sparse and narrow to evaluate a repeatable strategy. In particular, the agent itself reported low confidence because its historical news and company evidence were absent. The live Yahoo news adapter is not an archival feed. Alpha Vantage documents `NEWS_SENTIMENT` time filters for historical windows, but marks the endpoint as premium; these runs did not use that service or any API key ([Alpha Vantage documentation](https://www.alphavantage.co/documentation/#news-sentiment)).
 
-For a stronger experiment, prepare point-in-time research fixtures for the chosen universe, include a broader and less correlated set of favorites, and run more frequent reviews (for example `--every-n-bars 5` or `20`) across multiple market regimes. Keep the current fixed scenario separate from the live account: it does not import current balances or reconstruct historical holdings. A useful outcome is a comparison against cash and passive benchmarks with the same dates and costs, not a single profitable run.
+For a stronger experiment, prepare point-in-time research fixtures for the chosen universe, include a broader and less correlated set of favorites, and run more frequent reviews (for example `--every-n-bars 5` or `20`) across multiple market regimes. The older fixed scenario above does not import current balances. The separate favorites run started from a timestamped private cash snapshot, but it remains a counterfactual and does not reconstruct historical holdings or query the live account during replay. A useful outcome is a comparison against cash and passive benchmarks with the same dates and costs, not a single profitable run.
+
+### Why the first broad Codex replays failed (2026-12-09)
+
+The failures were at the Codex-to-simulator boundary, not Trade Republic's live broker:
+
+- Noninteractive Codex execution initially left write tools in `auto` approval mode while global approval was `never`; the simulator's order and decision-journal writes failed. Approval is now scoped to those write tools on the local simulation MCP only.
+- After that, the real model emitted tool inputs outside the shared schema: journal summaries over 2,000 characters, an undeclared continuation field, a fractional unit quantity, and later empty thesis/evidence fields. The MCP schema, input validation, and evaluator prompt now agree on the 4,000-character summary, integer units, declared fields, and evidence references.
+- The Codex JSONL runner initially rejected non-action `reasoning` and `todo_list` metadata. It now discards those contents and still rejects unsupported action events.
+- The next attempt emitted a `web_search` event even though the runner had `tools.web_search = false`; Codex's separate top-level `web_search` mode was still at its default. The runner now sets `web_search = "disabled"`, and the prompt forbids external browsing during historical replay to prevent future-information leakage.
+
+Each issue appeared only when the real Codex CLI, model output, and local MCP were exercised together over many dates. The one-date diagnostic passed all 23 simulator MCP calls, and the restarted full replay has passed its former stopping date. These runs use the local simulator; they do not send orders to Trade Republic.
+
+### GPT-6 Luna high, current favorites (2026-12-09)
+
+The accepted replay used the private cash snapshot, zero starting positions, 18 current favorites, daily historical data from 2022-07-01 through 2026-12-08, and 41 decision dates spaced 40 bars apart. It is a counterfactual: today's favorite list is applied to earlier years, and the replay does not reconstruct the account's historical holdings. There were no dated news, filing, company-fundamental, or macro fixtures, so the agent could not perform point-in-time news research.
+
+| Run | Reviews | Orders / fills | Agent return | Cash baseline | Equal-weight 18-favorite benchmark | Max drawdown | Model cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `gpt-6-luna-high-current-cash-favorites-no-web-20261209` | 41 / 41 | 7 / 6 | +19.6125% | 0.0000% | +245.9608% | 9.0055% | Unknown |
+
+The agent made a nominal gain over cash but underperformed the passive benchmark by **226.3483 percentage points**. Six orders filled and one was canceled at the replay boundary; the 41 decision records were accepted, all 1,142 MCP calls succeeded, and the final portfolio ledger matched the report. Modeled fees were €6.99. Codex reported 11,573,564 input tokens, 190,087 output tokens, and 59,541 reasoning tokens; it did not report a USD charge, so model cost remains unknown. The report confirms no network access, no live credentials, and use of only the local Trade Republic simulator.
+
+This result does not show a reliable edge. The current-favorites universe introduces look-ahead selection, the input starts with current cash rather than historical positions, point-in-time news and filings are absent, review spacing is sparse, and the benchmark is fully invested while the agent may hold cash. These limitations make the strong passive return an important comparison, but not a tradable forecast.
+
+Report: `~/.tradingagents/simulation-runs/gpt-6-luna-high-current-cash-favorites-no-web-20261209/report.json`.

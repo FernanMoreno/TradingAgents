@@ -759,6 +759,146 @@ def test_blind_agent_sees_normal_trade_republic_contract_and_data(tmp_path):
     assert "simulation" not in json.dumps(orders).lower()
 
 
+def test_blind_deferred_order_hides_replay_schedule_and_transparent_mode_keeps_it(tmp_path):
+    scenario = _scenario(tmp_path)
+    blind_server = create_simulation_server(
+        scenario, blind=True, as_of="2026-01-07", defer_fills=True
+    )
+    transparent_server = create_simulation_server(
+        scenario, as_of="2026-01-07", defer_fills=True
+    )
+    order_request = {
+        "isin": _ISIN,
+        "exchange_id": "LSX",
+        "side": "buy",
+        "quantity": 1,
+        "order_type": "market",
+    }
+
+    async def call(server, name, arguments):
+        _content, structured = await server.call_tool(name, arguments)
+        assert structured is not None
+        return structured
+
+    async def inspect():
+        blind_order = await call(blind_server, "tr_request_order", order_request)
+        blind_orders = await call(
+            blind_server, "tr_orders", {"include_terminated": True}
+        )
+        transparent_order = await call(
+            transparent_server, "tr_request_order", order_request
+        )
+        return blind_order, blind_orders, transparent_order
+
+    blind_order, blind_orders, transparent_order = asyncio.run(inspect())
+    blind_output = json.dumps((blind_order, blind_orders), ensure_ascii=False).casefold()
+
+    assert blind_order["state"] == "open"
+    assert blind_order["reason"] == "accepted"
+    assert blind_order["filled_quantity"] == 0
+    assert blind_orders["result"][0]["status"] == "open"
+    assert blind_orders["result"][0]["source"] == "trade_republic"
+    for internal_marker in ("simulation", "simulated", "next_candle", "defer", "replay"):
+        assert internal_marker not in blind_output
+    assert transparent_order["reason"] == "deferred_until_next_candle"
+    assert transparent_order["simulated"] is True
+
+
+def test_blind_research_results_hide_internal_fixture_provenance(tmp_path):
+    scenario = _scenario(tmp_path)
+    server = create_simulation_server(
+        scenario, blind=True, as_of="2026-01-09T00:00:00Z"
+    )
+
+    async def inspect():
+        async def call(name, arguments):
+            _content, structured = await server.call_tool(name, arguments)
+            assert structured is not None
+            return structured
+
+        return {
+            "news": await call("tr_research_news", {
+                "query": "demo", "start_date": "2026-01-01",
+                "end_date": "2026-01-09", "isin": _ISIN, "exchange_id": "LSX",
+            }),
+            "company": await call("tr_company_context", {
+                "isin": _ISIN, "exchange_id": "LSX", "as_of": "2026-01-09T00:00:00Z",
+            }),
+            "bundle": await call("tr_research_bundle", {
+                "isin": _ISIN, "exchange_id": "LSX", "news_query": "demo",
+                "news_start_date": "2026-01-01", "news_end_date": "2026-01-09",
+            }),
+        }
+
+    results = asyncio.run(inspect())
+    serialized = json.dumps(results, ensure_ascii=False).casefold()
+
+    assert "scenario_fixtures" not in serialized
+    assert "local dated fixture" not in serialized
+    assert "local point-in-time fixture" not in serialized
+    assert results["news"]["status"] == "coverage_unknown"
+    assert results["company"]["profile"]["status"] == "withheld_current_only"
+    assert {gap["reason"] for gap in results["bundle"]["coverage_gaps"]} == {
+        "current_only", "news_coverage_unknown",
+    }
+
+
+def test_blind_research_results_keep_real_source_attribution(tmp_path):
+    scenario = _scenario(tmp_path)
+    config = json.loads(scenario.read_text(encoding="utf-8"))
+    config["research"] = {"items": [
+        {
+            "kind": "news", "provider": "Reuters", "instrument_isin": _ISIN,
+            "exchange_id": "LSX", "query": "demo",
+            "published_at": "2026-01-08T12:00:00Z",
+            "retrieved_at": "2026-01-08T13:00:00Z",
+            "title": "Demo reports quarterly results", "summary": "Revenue increased.",
+            "url": "https://news.example/demo-results", "vintage": "point_in_time",
+        },
+        {
+            "kind": "fundamental", "provider": "SEC EDGAR", "instrument_isin": _ISIN,
+            "exchange_id": "LSX", "observed_at": "2026-01-08T12:00:00Z",
+            "retrieved_at": "2026-01-08T13:00:00Z", "title": "Quarterly filing",
+            "payload": {"revenue": 125}, "vintage": "point_in_time",
+        },
+    ]}
+    scenario.write_text(json.dumps(config), encoding="utf-8")
+    server = create_simulation_server(
+        scenario, blind=True, as_of="2026-01-09T00:00:00Z"
+    )
+
+    async def inspect():
+        async def call(name, arguments):
+            _content, structured = await server.call_tool(name, arguments)
+            assert structured is not None
+            return structured
+
+        news = await call("tr_research_news", {
+            "query": "demo", "start_date": "2026-01-01",
+            "end_date": "2026-01-09", "isin": _ISIN, "exchange_id": "LSX",
+        })
+        company = await call("tr_company_context", {
+            "isin": _ISIN, "exchange_id": "LSX", "as_of": "2026-01-09T00:00:00Z",
+        })
+        bundle = await call("tr_research_bundle", {
+            "isin": _ISIN, "exchange_id": "LSX", "news_query": "demo",
+            "news_start_date": "2026-01-01", "news_end_date": "2026-01-09",
+        })
+        return news, company, bundle
+
+    news, company, bundle = asyncio.run(inspect())
+    serialized = json.dumps((news, company, bundle), ensure_ascii=False).casefold()
+
+    assert "scenario_fixtures" not in serialized
+    assert "local dated fixture" not in serialized
+    assert "local point-in-time fixture" not in serialized
+    assert news["items"][0]["provider"] == "Reuters"
+    assert news["items"][0]["published_at"] == "2026-01-08T12:00:00+00:00"
+    assert json.loads(company["profile"]["content"])[0]["provider"] == "SEC EDGAR"
+    assert bundle["candidate"]["news"][0]["provider"] == "Reuters"
+    assert bundle["candidate"]["news"][0]["source_name"] == "Reuters"
+
+
 def test_simulation_scenario_rejects_currency_mismatch(tmp_path):
     scenario = _scenario(tmp_path)
     config = json.loads(scenario.read_text(encoding="utf-8"))

@@ -113,6 +113,28 @@
 - [x] T051 [US4] Make shared MCP order-request descriptions and annotations accurately disclose policy-controlled live dispatch and local-only simulation effects, with runtime-independent metadata assertions in `tests/test_traderepublic_mcp.py` and `tests/test_traderepublic_sim_mcp.py`.
 - [x] T050 Run focused and full applicable tests, Ruff, Import Linter, and `project-composition-check tai`; review the final diff and refresh `specs/041-autonomous-trading-research/graphify-impact.md` with source-verified residual risks.
 
+## Phase 11: MCP schema guidance and structured journal bounds
+
+**Independent Test**: Inspect the shared MCP schemas. Search exposes only supported asset filters and tells the agent to use `fund` for ETF searches. A 2,500-character decision summary records successfully, while a summary over the documented 4,000-character limit is rejected. Preview and request order schemas require positive integer quantities and describe whole instrument units.
+
+- [x] T052 [P] Add regression tests for the search asset-type enum and a valid 1,500-character decision summary in `tests/test_traderepublic_mcp.py` and `tests/test_traderepublic_decision_context.py`.
+- [x] T053 Align the shared MCP search schema/description, decision-summary validation bound, and model-agnostic Trade Republic operator instructions with the supported contract.
+- [x] T054 Run focused and full tests, Import Linter, Graphify refresh, project composition check, and composition review; update `specs/041-autonomous-trading-research/graphify-impact.md` and `specs/041-autonomous-trading-research/composition-review.md`.
+
+## Phase 12: Align order and journal contracts with agent output
+
+**Independent Test**: The journal schema accepts a 2,500-character thesis and rejects a thesis over 4,000 characters; the agent prompt says to use only declared fields. Both order tools publish a positive integer quantity and reject boolean/fractional values at runtime without calling the service. A full blind replay completes with no failed MCP calls.
+
+- [x] T055 Raise the shared decision-summary bound to 4,000 characters, publish the allowed fields and whole-unit quantity constraint, use strict integer validation, and add schema/runtime/prompt regressions in the decision context, MCP tool and evaluator tests.
+- [x] T056 Repeat the current-cash 41-review evaluation from a fresh read-only account snapshot and audit every MCP call, order, fill and execution boundary. The completed run exposed three remaining decision-journal input errors, recorded below.
+
+## Phase 13: Normalize malformed journal payloads and guide evidence references
+
+**Independent Test**: A `thesis_summary2` continuation is joined into the bounded thesis while other unknown fields remain rejected. The MCP prompt requires a non-empty thesis and only non-empty evidence fingerprints returned by tools. A complete current-cash replay has no failed MCP calls.
+
+- [x] T057 Join numbered thesis continuation fields into one bounded summary, strengthen journal/evidence guidance, and add model/MCP/prompt regressions.
+- [x] T058 Repeat the 41-review current-cash evaluation from a fresh read-only account snapshot; audit tool statuses and reconcile orders, fills, and portfolio ledger. Final run completed 41/41 with 1,142 successful MCP calls, six fills, one canceled order, and report/ledger reconciliation.
+
 ## Dependencies
 
 - T001-T003 precede T004-T010.

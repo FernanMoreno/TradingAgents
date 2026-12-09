@@ -9,6 +9,10 @@ The live and blind simulation MCP servers expose the same tool names and input s
 Input: ISIN, exchange (optional), bounded history range, bounded news lookback, and item limits.<br>
 Output: resolved identity, price history/indicators, company news, query news, available company context, and explicit coverage gaps.
 
+### Candidate search
+
+`tr_search.asset_type` accepts `stock`, `fund`, `derivative`, `crypto`, or `bond`. Trade Republic ETFs are queried with `fund`; unsupported aliases such as `etf` are excluded from the input schema.
+
 ### News search
 
 Input: text query, optional resolved instrument identity, `from`/`to` dates, and a maximum result count.<br>
@@ -31,7 +35,7 @@ Output: current account and favorites context plus one validated `ResearchBundle
 
 - `tr_decision_context` returns the current account snapshot, active non-secret risk mandate, candidate briefs, and a bounded set of relevant prior `DecisionMemoryRecord` values.
 - `tr_record_decision` accepts one bounded structured record after a decision. It cannot change order authority, account settings, risk limits, or broker state.
-- The record input includes instrument references, action, a concise thesis, explicit invalidation conditions, dated evidence references, order references, and a known outcome. The service supplies decision/creation timestamps and source fingerprint.
+- The record input includes instrument references, action, a concise thesis (maximum 4,000 characters), up to ten invalidation conditions (maximum 300 characters each), dated evidence references, order references, and a known outcome. The tool schema, description, and operator instructions expose these bounds and instruct agents to send only declared fields. The service supplies decision/creation timestamps and source fingerprint. Order tools require positive integer instrument units and describe that fractional quantities are unsupported.
 - The live journal is scoped to the authenticated account. The blind journal is scoped to one scenario run and only returns records available at its evaluator timestamp.
 - Results include the selected prior record IDs and context-budget status. Full previous assistant responses are not returned as memory.
 

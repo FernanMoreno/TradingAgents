@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tradingagents.execution.config import DecisionContextPolicy
 
@@ -72,7 +72,7 @@ class DecisionMemoryRecord(BaseModel):
     created_at: datetime
     instruments: list[DecisionInstrumentReference] = Field(default_factory=list, max_length=50)
     action: Literal["buy", "sell", "hold", "no_candidate"]
-    thesis_summary: str = Field(min_length=1, max_length=1200)
+    thesis_summary: str = Field(min_length=1, max_length=4000)
     invalidation_conditions: list[str] = Field(default_factory=list, max_length=10)
     evidence_refs: list[DecisionEvidenceReference] = Field(default_factory=list, max_length=20)
     order_refs: list[DecisionOrderReference] = Field(default_factory=list, max_length=20)
@@ -106,7 +106,7 @@ class DecisionRecordInput(BaseModel):
     decision_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
     instruments: list[DecisionInstrumentReference] = Field(default_factory=list, max_length=50)
     action: Literal["buy", "sell", "hold", "no_candidate"]
-    thesis_summary: str = Field(min_length=1, max_length=1200)
+    thesis_summary: str = Field(min_length=1, max_length=4000)
     invalidation_conditions: list[str] = Field(default_factory=list, max_length=10)
     evidence_refs: list[DecisionEvidenceReference] = Field(default_factory=list, max_length=20)
     order_refs: list[DecisionOrderReference] = Field(default_factory=list, max_length=20)
@@ -114,6 +114,35 @@ class DecisionRecordInput(BaseModel):
         "pending", "filled", "partially_filled", "expired", "canceled", "rejected", "unknown",
         "not_applicable",
     ] = "not_applicable"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _join_summary_continuations(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        continuation_keys = sorted(
+            (
+                key for key in value
+                if key.startswith("thesis_summary")
+                and key.removeprefix("thesis_summary").isdigit()
+                and int(key.removeprefix("thesis_summary")) >= 2
+            ),
+            key=lambda key: int(key.removeprefix("thesis_summary")),
+        )
+        if not continuation_keys:
+            return value
+        normalized = dict(value)
+        summary = normalized.get("thesis_summary", "")
+        if not isinstance(summary, str):
+            raise ValueError("thesis_summary must be text")
+        pieces = [summary]
+        for key in continuation_keys:
+            continuation = normalized.pop(key)
+            if not isinstance(continuation, str):
+                raise ValueError("thesis summary continuation must be text")
+            pieces.append(continuation)
+        normalized["thesis_summary"] = "\n".join(piece.strip() for piece in pieces if piece.strip())
+        return normalized
 
     @field_validator("invalidation_conditions")
     @classmethod

@@ -32,6 +32,12 @@
 - **Rationale**: The local alias routes to the isolated scenario-backed MCP in the evaluation environment; the agent has no tool path to the configured live server.
 - **Alternatives considered**: Inherit all parent tools. Rejected because it could expose the live service and unrelated capabilities.
 
+### Keep research coverage honest without exposing the simulator
+
+- **Decision**: In blind mode, preserve real provider/publisher metadata from dated records, but replace the internal `scenario_fixtures` placeholder and local-fixture wording with neutral unknown/unavailable provenance. Keep the coverage status and reason visible. Transparent mode retains fixture labels.
+- **Rationale**: The agent must be able to assess evidence gaps without learning that its data came from the local replay implementation, and it must not be told a made-up external provider.
+- **Alternatives considered**: Rename the fixture provider to a real news provider. Rejected because that would falsely attribute evidence; remove coverage gaps. Rejected because it would hide material uncertainty.
+
 ## Graphify and source evidence
 
 Graphify was not available: neither graphify nor project-graph is on PATH, and graphify-out/.graphify_python points to a missing interpreter. The checked-in graph snapshot predates this implementation. Preserve the existing untracked graphify-out and use the explicit source impact review recorded in [graphify-impact.md](graphify-impact.md).

@@ -82,7 +82,9 @@ def evaluate_agent(
     scenario: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),  # noqa: B008
     output_root: Path | None = typer.Option(None, "--output-root", help="Evaluation output root."),  # noqa: B008
     run_id: str | None = typer.Option(None, "--run-id", help="Unique output run name."),  # noqa: B008
-    model: str = typer.Option("sonnet", "--model", help="Claude model alias: sonnet, opus, or haiku."),
+    model: str = typer.Option(
+        "sonnet", "--model", help="Model alias: sonnet, opus, haiku, or gpt-6-luna."
+    ),
     effort: str = typer.Option("medium", "--effort", help="Reasoning effort: low, medium, high, xhigh, or max."),
     max_steps: int = typer.Option(10, "--max-steps", min=1, max=1000,
                                   help="Maximum agent decisions/model calls."),
@@ -90,12 +92,29 @@ def evaluate_agent(
                                      help="Advance this many candle timestamps between decisions."),
     warmup_bars: int = typer.Option(220, "--warmup-bars", min=0, max=10000,
                                     help="Skip initial bars so up to 200-session indicators can warm up."),
-    max_budget_usd: float = typer.Option(2.0, "--max-budget-usd", min=0.01,
-                                         help="Hard total model-call budget for this run."),
+    max_budget_usd: float | None = typer.Option(
+        None, "--max-budget-usd", min=0.01,
+        help="Total Claude model-call budget; defaults to $2.00 for Claude runs."
+    ),
+    no_cost_limit: bool = typer.Option(
+        False, "--no-cost-limit", help="Run GPT-6 Luna without an application USD cost ceiling."
+    ),
+    min_turn_budget_usd: float = typer.Option(
+        0.25, "--min-turn-budget-usd", min=0.0,
+        help="Skip another model review when less than this budget remains."),
     start_date: str | None = typer.Option(None, "--start-date", help="First evaluation date, inclusive."),
     end_date: str | None = typer.Option(None, "--end-date", help="Last evaluation date, inclusive."),
 ) -> None:
-    """Evaluate a Claude agent through the blind, local Trade Republic MCP over time."""
+    """Evaluate a model through the blind, local Trade Republic MCP over time."""
+    if no_cost_limit and model != "gpt-6-luna":
+        _fail(SimulationError("--no-cost-limit is only supported with --model gpt-6-luna"))
+    if no_cost_limit and max_budget_usd is not None:
+        _fail(SimulationError("--max-budget-usd cannot be combined with --no-cost-limit"))
+    if model == "gpt-6-luna" and not no_cost_limit:
+        _fail(SimulationError("gpt-6-luna requires explicit --no-cost-limit"))
+    effective_budget = None if no_cost_limit else (
+        max_budget_usd if max_budget_usd is not None else 2.0
+    )
     try:
         run_dir = run_agent_evaluation(
             scenario,
@@ -106,7 +125,8 @@ def evaluate_agent(
             max_steps=max_steps,
             every_n_bars=every_n_bars,
             warmup_bars=warmup_bars,
-            max_budget_usd=max_budget_usd,
+            max_budget_usd=effective_budget,
+            min_turn_budget_usd=min_turn_budget_usd if effective_budget is not None else 0.0,
             start_date=start_date,
             end_date=end_date,
         )
@@ -118,10 +138,30 @@ def evaluate_agent(
     typer.echo(f"Blind agent evaluation: {run_dir}")
     typer.echo(f"Agent equity: {metrics['initial_equity']:.2f} -> {metrics['final_equity']:.2f}")
     typer.echo(f"Net result: {metrics['net_profit']:.2f} ({metrics['total_return_pct']:.4f}%)")
+    model_cost = metrics.get("model_cost_usd")
+    cost_label = f"${model_cost:.4f}" if model_cost is not None else "unknown"
     typer.echo(
         f"Fees: {metrics['total_fees']:.2f}; drawdown: {metrics['max_drawdown_pct']:.4f}%; "
-        f"model cost: ${metrics['model_cost_usd']:.4f}"
+        f"model cost: {cost_label}"
     )
+    usage = metrics.get("model_token_usage")
+    if isinstance(usage, dict):
+        typer.echo(
+            "Model tokens: "
+            f"{usage.get('input_tokens', 0)} input, "
+            f"{usage.get('output_tokens', 0)} output, "
+            f"{usage.get('reasoning_output_tokens', 0)} reasoning"
+        )
+    execution = saved_report.get("agent_execution", {})
+    if execution.get("status") == "stopped":
+        typer.echo(
+            f"Agent stopped ({execution.get('stop_reason')}) after "
+            f"{execution.get('completed_reviews', metrics['decisions'])}/"
+            f"{execution.get('planned_reviews', max_steps)} reviews; replay completed."
+        )
+    budget_overrun = metrics.get("model_budget_overrun_usd")
+    if budget_overrun is not None and budget_overrun > 0:
+        typer.echo(f"Model budget overrun: ${budget_overrun:.4f}")
     if benchmark.get("status") == "available":
         typer.echo(f"Equal-weight buy-and-hold: {benchmark['total_return_pct']:.4f}%")
     typer.echo(f"Report: {run_dir / 'report.json'}")

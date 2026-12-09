@@ -16,7 +16,7 @@ Complete the Trade Republic agent as one auditable capability: configured resear
 **Testing**: Pytest, Ruff, Import Linter, live/blind tool-contract tests, simulation replay tests, and `project-composition-check tai`<br>
 **Target Platform**: Local Linux/WSL and supported developer hosts; live broker session remains outside the blind evaluator<br>
 **Project Type**: Python library, CLI, and MCP servers<br>
-**Performance Goals**: Produce bounded research/context results; complete configured chronological runs within their step and model-cost budgets; do not make a release-quality claim from one pilot<br>
+**Performance Goals**: Produce bounded research/context results; complete configured chronological runs within their step/date/timeout limits and any enabled model-cost budget; report unknown provider cost honestly; do not make a release-quality claim from one pilot<br>
 **Constraints**: No network research, shell, browser, credentials, or evaluator clock in the blind agent process. Unknown price basis or unsupported interval must be reported. Live automatic execution must fail closed unless every explicit account authorization and risk gate passes.<br>
 **Scale/Scope**: One account per live context; a configured candidate universe; repeated decisions over local historical scenarios; minimum release-readiness matrix of three runs with a holdout window.
 
@@ -46,13 +46,14 @@ Complete the Trade Republic agent as one auditable capability: configured resear
 ### Decision context and memory
 
 - Build each decision context from the latest broker account/order snapshot, the active risk mandate, the requested candidate brief, and a bounded set of relevant prior decision records.
-- Store a structured record with decision time, candidate identities, action, concise thesis, evidence references, invalidation conditions, order references/statuses, outcome when known, and source/as-of metadata. Do not feed prior raw assistant responses or article bodies back as memory.
+- Store a structured record with decision time, candidate identities, action, concise thesis, evidence references, invalidation conditions, order references/statuses, outcome when known, and source/as-of metadata. Bound thesis summaries to 4,000 characters and invalidation conditions to 300 characters; expose both limits to the agent and require only declared fields. Order tools require positive integer instrument units. Do not feed prior raw assistant responses or article bodies back as memory.
 - Keep full prompt/response artifacts only in the evaluator's private run output and audit metadata. The agent-facing history contains selected structured records within a server/evaluator-owned `DecisionContextPolicy` that caps serialized size and record count; the agent cannot raise those limits. Stale or conflicting records are marked and never override the broker snapshot.
 - Keep live and scenario journals separate. In a blind run, a record or outcome becomes visible only after its evaluator timestamp; the agent receives no explicit simulation label.
 
 ### Blind evaluation and scenario matrix
 
 - The evaluator owns time, state, settlement, and budgets. The agent gets the same tool names/input schemas as the live operator, backed only by local scenario data and simulated account state.
+- The shared `tr_search` input schema enumerates the filters actually accepted by the live adapter; its description explains that ETF search uses the `fund` filter.
 - Keep cash, positions, average costs, open orders, fills, and structured decision records across chronological steps. New orders cannot fill on the candle that created them. Cancellation takes effect only after its request is processed at an eligible later boundary.
 - Preserve interval and price-adjustment metadata from data sidecars. Compute annualized volatility and Sharpe only when all price series use one supported convention and the sample is adequate; derive periods/year from the declared interval and cadence. If metadata is absent, intervals conflict, or a sample is insufficient, mark annualized values unavailable with a reason.
 - Add a matrix manifest referencing separately prepared scenario files, with per-run date window, universe, holdout/development role, and shared model/budget settings. Run each scenario independently, then write a comparison report with each benchmark, market conditions, model cost, data fingerprint, price basis, and modeled/unmodeled costs.

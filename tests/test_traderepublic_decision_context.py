@@ -59,6 +59,41 @@ def test_decision_record_rejects_unbounded_article_content_and_credentials():
         DecisionMemoryRecord.model_validate({**base, "session_token": "secret"})
 
 
+def test_decision_summary_accepts_richer_agent_briefs_but_remains_bounded():
+    summary = "x" * 2500
+    stored = _record("long-summary", summary=summary)
+    supplied = DecisionRecordInput(
+        decision_id="long-summary-input",
+        instruments=[{"isin": _APPLE, "exchange_id": "XNAS"}],
+        action="hold",
+        thesis_summary=summary,
+    )
+
+    assert len(stored.thesis_summary) == len(supplied.thesis_summary) == 2500
+    with pytest.raises(ValidationError):
+        _record("too-long", summary="x" * 4001)
+
+
+def test_decision_input_joins_known_summary_continuations_but_forbids_other_extras():
+    raw = {
+        "decision_id": "continued-summary",
+        "instruments": [{"isin": _APPLE, "exchange_id": "XNAS"}],
+        "action": "hold",
+        "thesis_summary": "A" * 1500,
+        "thesis_summary2": "B" * 1000,
+    }
+    record = DecisionRecordInput.model_validate(raw)
+
+    assert record.thesis_summary == "A" * 1500 + "\n" + "B" * 1000
+    assert len(record.thesis_summary) == 2501
+    with pytest.raises(ValidationError):
+        DecisionRecordInput.model_validate({**raw, "unknown_extra": "not accepted"})
+    with pytest.raises(ValidationError):
+        DecisionRecordInput.model_validate({
+            **raw, "thesis_summary": "A" * 3000, "thesis_summary2": "B" * 1001,
+        })
+
+
 def test_context_excludes_future_records_and_marks_stale_records():
     fresh = _record("fresh", as_of=_NOW - timedelta(days=2))
     stale = _record("stale", as_of=_NOW - timedelta(days=120), isin=_SAP)

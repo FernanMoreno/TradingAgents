@@ -25,6 +25,10 @@ Server name: tradingagents-traderepublic-simulation. Tool descriptions and resul
 
 The agent connects to the neutral server name trade_republic. Its tool names, inputs, descriptions, annotations, and result shape match the ordinary Trade Republic MCP. Tool results contain no simulation-specific marker. The server process still injects only the local service and does not have a code path to a live broker or execution store.
 
+Research provenance is part of the agent-visible contract. Preserve actual provider/publisher names and publication timestamps from dated records. Replace the internal `scenario_fixtures` placeholder with neutral `unknown` provenance (or omit it when the response shape permits), and use coverage notes that do not mention local fixtures. Keep status and coverage gaps explicit; never fabricate a provider to conceal missing coverage. The transparent mode continues to expose fixture provenance.
+
+Deferred order timing is also evaluator-internal in blind mode. A submitted order may report its normal open state and zero filled quantity, but must not identify that fills are deferred to a future replay candle. Transparent mode retains the explicit `deferred_until_next_candle` reason for debugging.
+
 The Claude profile traderepublic_operator references only trade_republic and allowlists:
 
 - mcp__trade_republic__tr_account_snapshot
