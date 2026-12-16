@@ -225,13 +225,16 @@ def test_closed_market_retries_pending_notifications_from_prior_session(
 
 @pytest.mark.unit
 def test_repeated_broker_failures_notify_at_threshold_once_then_success_resets(tmp_path, monkeypatch):
-    from tradingagents.graph import trading_graph
+    import builtins
 
-    class ForbiddenGraph:
-        def __init__(self, *args, **kwargs):
-            pytest.fail("watch pass must not construct an analysis graph")
+    original_import = builtins.__import__
 
-    monkeypatch.setattr(trading_graph, "TradingAgentsGraph", ForbiddenGraph)
+    def deny_model_runtime(name, *args, **kwargs):
+        if name.startswith(("tradingagents.graph", "tradingagents.agents", "tradingagents.llm_clients")):
+            pytest.fail(f"watch pass imported retired model runtime: {name}")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", deny_model_runtime)
     store = ExecutionStore(tmp_path / "state.db")
     audit = AuditLog(store)
     markets = _MarketData()
@@ -587,7 +590,7 @@ def test_live_close_approval_alert_retries_after_delivery_failure(tmp_path):
 
     store = ExecutionStore(tmp_path / "exit.db")
     audit = AuditLog(store)
-    session_date = datetime.fromtimestamp(now, ZoneInfo("America/New_York")).date().isoformat()
+    session_date = datetime.fromtimestamp(now, ZoneInfo(broker.session_timezone)).date().isoformat()
     action = store.watch_action_for(broker.account_key, "live", session_date, "AAPL", "close")
     assert action["status"] == "pending_approval"
     assert action["body"]["notification_status"] == "notification_failed"
@@ -622,7 +625,7 @@ def test_live_close_approval_alert_is_suppressed_after_intent_is_decided(tmp_pat
     markets = _MarketData({"AAPL": _mark(bid=91.9, observed_at=now - 1)})
     run_watch_pass(config, broker, markets, store, audit, notify=notify,
                    approval=ApprovalPolicy(mode="auto"), live_enabled=True)
-    session_date = datetime.fromtimestamp(now, ZoneInfo("America/New_York")).date().isoformat()
+    session_date = datetime.fromtimestamp(now, ZoneInfo(broker.session_timezone)).date().isoformat()
     action = store.watch_action_for(broker.account_key, "live", session_date, "AAPL", "close")
 
     assert store.decide(action["intent_id"], "approve", channel="cli", actor="operator")[0]
@@ -758,7 +761,7 @@ def test_restart_recovers_live_close_alert_if_intent_was_queued_before_notice_pe
 
     store, broker, config, audit, _ = setup_exit(tmp_path, mode="live")
     now = time.time()
-    session_date = datetime.fromtimestamp(now, ZoneInfo("America/New_York")).date().isoformat()
+    session_date = datetime.fromtimestamp(now, ZoneInfo(broker.session_timezone)).date().isoformat()
     config = config.model_copy(update={"watch": WatchPolicy(
         enabled=True, max_quote_age_seconds=60, provider_timeout_seconds=3,
         failure_notification_threshold=2, position_action="close")})
@@ -769,7 +772,10 @@ def test_restart_recovers_live_close_alert_if_intent_was_queued_before_notice_pe
     }
     assert store.reserve_watch_action(broker.account_key, "live", session_date, "AAPL", "close",
                                      "interrupted-close", details)
-    pending = _close_intent(broker.account_key, "live", session_date, "AAPL", 10, 91.9).model_copy(
+    pending = _close_intent(
+        broker.account_key, "live", session_date, "AAPL", 10, 91.9,
+        instrument=broker.snapshot().position_instruments["AAPL"],
+    ).model_copy(
         update={"state": IntentState.PENDING_APPROVAL, "approval_reason": "live_account",
                 "expires_at": now + 3600, "nonce": "1234"})
     store.insert_intent(pending)
@@ -811,7 +817,7 @@ def test_live_close_alert_recovers_when_pending_audit_write_fails(tmp_path):
                    store, audit, notify=notifications.append,
                    approval=ApprovalPolicy(mode="auto"), live_enabled=True)
 
-    session_date = datetime.fromtimestamp(now, ZoneInfo("America/New_York")).date().isoformat()
+    session_date = datetime.fromtimestamp(now, ZoneInfo(broker.session_timezone)).date().isoformat()
     action = store.watch_action_for(broker.account_key, "live", session_date, "AAPL", "close")
     assert store.list_by_state(IntentState.PENDING_APPROVAL)
     assert action["status"] == "pending_approval"
@@ -841,7 +847,7 @@ def test_close_action_uses_full_position_and_existing_post_fill_stop_coordinator
     assert any(order.order_type == "stop" and order.status == "accepted"
                for order in broker.snapshot().open_orders)
     action = store.watch_action_for(broker.account_key, "paper",
-                                    datetime.fromtimestamp(now, ZoneInfo("America/New_York")).date().isoformat(),
+                                    datetime.fromtimestamp(now, ZoneInfo(broker.session_timezone)).date().isoformat(),
                                     "AAPL", "close")
     assert action["status"] == "submitted"
 
@@ -904,7 +910,7 @@ def test_reserved_close_resumes_after_restart_with_fresh_quote(tmp_path):
                             "provider_timeout_seconds": 3, "failure_notification_threshold": 2,
                             "position_action": "close"})
     now = time.time()
-    session_date = datetime.fromtimestamp(now, ZoneInfo("America/New_York")).date().isoformat()
+    session_date = datetime.fromtimestamp(now, ZoneInfo(broker.session_timezone)).date().isoformat()
     action_id = _watch_action_id("account-a", "paper", session_date, "AAPL", "close")
     assert store.reserve_watch_action(
         "account-a", "paper", session_date, "AAPL", "close", action_id,

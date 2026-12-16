@@ -1,0 +1,9 @@
+[Unit]
+Description=Wake external TradingAgents operator for mandate %i
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 10:15:00 America/New_York
+Persistent=false
+
+[Install]
+WantedBy=timers.target

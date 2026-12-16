@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from tradingagents.dataflows import daily_cache, fred, polymarket, yfinance_news
+from tradingagents.dataflows import daily_cache, defaults, fred, polymarket, yfinance_news
 from tradingagents.dataflows.config import get_config, run_config
 
 SECRET = "fred-key-0123456789"
@@ -139,12 +139,10 @@ def test_macro_cache_off_always_fetches(clock, monkeypatch, searches):
 def test_macro_cache_env_var(monkeypatch):
     import importlib
 
-    from tradingagents import default_config
-
-    assert default_config.DEFAULT_CONFIG["macro_cache"] is True
+    assert defaults.DATAFLOW_DEFAULTS["macro_cache"] is True
     monkeypatch.setenv("TRADINGAGENTS_MACRO_CACHE", "off")
     try:
-        assert importlib.reload(default_config).DEFAULT_CONFIG["macro_cache"] is False
+        assert importlib.reload(defaults).DATAFLOW_DEFAULTS["macro_cache"] is False
     finally:
         monkeypatch.delenv("TRADINGAGENTS_MACRO_CACHE")
-        importlib.reload(default_config)
+        importlib.reload(defaults)

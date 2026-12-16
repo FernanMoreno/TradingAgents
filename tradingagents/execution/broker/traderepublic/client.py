@@ -528,6 +528,7 @@ class TRWebSocket:
             await sub.close()
 
     async def _read_loop(self, connection) -> None:
+        failure = None
         try:
             async for raw in connection:
                 if isinstance(raw, bytes):
@@ -536,12 +537,18 @@ class TRWebSocket:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            for subscription in self._subscriptions.values():
-                subscription._queue.put_nowait(("error", ConnectionError(type(exc).__name__)))
+            failure = ConnectionError(type(exc).__name__)
         finally:
             if self._connection is connection:
                 self._connection = None
                 self.connected_at = None
+            if self._reader is asyncio.current_task():
+                self._reader = None
+            for sub_id, subscription in list(self._subscriptions.items()):
+                self._subscriptions.pop(sub_id, None)
+                subscription.publish(
+                    "error" if failure is not None else "closed", failure,
+                )
 
     def _dispatch(self, raw: str) -> None:
         if raw == "connected" or raw.startswith("echo"):
@@ -553,24 +560,31 @@ class TRWebSocket:
         if sub is None:
             return
         if frame.code == "A":
-            sub.last = frame.body
             try:
-                sub._queue.put_nowait(("data", json.loads(frame.body) if frame.body else {}))
+                value = json.loads(frame.body) if frame.body else {}
             except ValueError:
-                sub._queue.put_nowait(("error", ValueError("Trade Republic returned invalid JSON")))
+                sub.last = None
+                sub.publish("error", ValueError("Trade Republic returned invalid JSON"))
+                return
+            sub.last = frame.body
+            sub.publish("data", value)
         elif frame.code == "D":
             if sub.last is None:
                 return
             try:
-                sub.last = apply_delta(sub.last, frame.body)
-                sub._queue.put_nowait(("data", json.loads(sub.last)))
+                updated = apply_delta(sub.last, frame.body)
+                value = json.loads(updated)
             except (ValueError, TypeError):
-                sub._queue.put_nowait(("error", ValueError("Trade Republic delta is malformed")))
+                sub.last = None
+                sub.publish("error", ValueError("Trade Republic delta is malformed"))
+                return
+            sub.last = updated
+            sub.publish("data", value)
         elif frame.code == "C":
             self._subscriptions.pop(sub.id, None)
-            sub._queue.put_nowait(("closed", None))
+            sub.publish("closed", None)
         elif frame.code == "E":
-            sub._queue.put_nowait(("error", RuntimeError("Trade Republic subscription failed")))
+            sub.publish("error", RuntimeError("Trade Republic subscription failed"))
 
     async def close(self) -> None:
         connection, reader = self._connection, self._reader
@@ -584,7 +598,7 @@ class TRWebSocket:
                 await reader
         self._reader = None
         for sub in self._subscriptions.values():
-            sub._queue.put_nowait(("error", ConnectionError("Trade Republic websocket closed")))
+            sub.publish("error", ConnectionError("Trade Republic websocket closed"))
         self._subscriptions.clear()
 
 
@@ -593,8 +607,26 @@ class _Subscription:
         self.id = sub_id
         self.payload = payload
         self._client = client
-        self._queue: asyncio.Queue = asyncio.Queue()
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=32)
         self.last: str | None = None
+        self._overflowed = False
+
+    def publish(self, kind: str, value: Any) -> None:
+        if self._overflowed:
+            return
+        is_quote = self.payload.get("type") == "ticker"
+        if self._queue.full():
+            if kind == "data" and is_quote:
+                self._queue.get_nowait()
+            else:
+                while not self._queue.empty():
+                    self._queue.get_nowait()
+                self._queue.put_nowait(("error", ConnectionError(
+                    "Trade Republic subscription overflow; reconcile before continuing"
+                )))
+                self._overflowed = True
+                return
+        self._queue.put_nowait((kind, value))
 
     async def get(self, timeout: float | None = None):
         if timeout is None:

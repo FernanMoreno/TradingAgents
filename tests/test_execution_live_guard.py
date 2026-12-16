@@ -42,14 +42,16 @@ def test_live_is_off_by_default():
 @pytest.mark.unit
 def test_live_without_allow_live_is_refused(home):
     (home / "execution.yaml").write_text(LIMITS, encoding="utf-8")
-    result = runner.invoke(exec_app, ["run", "--tickers", "AAPL"], env={"TRADINGAGENTS_LIVE_CONFIRM": LIVE_PHRASE})
+    result = runner.invoke(exec_app, ["daemon", "--once"],
+                           env={"TRADINGAGENTS_LIVE_CONFIRM": LIVE_PHRASE})
     assert result.exit_code == 3 and "allow_live" in result.output
 
 
 @pytest.mark.unit
 def test_live_without_the_exact_phrase_is_refused(home):
     (home / "execution.yaml").write_text(LIMITS + "allow_live: true\n", encoding="utf-8")
-    result = runner.invoke(exec_app, ["run", "--tickers", "AAPL"], env={"TRADINGAGENTS_LIVE_CONFIRM": "yes"})
+    result = runner.invoke(exec_app, ["daemon", "--once"],
+                           env={"TRADINGAGENTS_LIVE_CONFIRM": "yes"})
     assert result.exit_code == 3 and "TRADINGAGENTS_LIVE_CONFIRM" in result.output
 
 

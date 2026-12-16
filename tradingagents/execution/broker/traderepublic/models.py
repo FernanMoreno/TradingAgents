@@ -76,6 +76,13 @@ class InstrumentIdentity(BaseModel):
             raise ValueError("instrument ticker is required")
         return value
 
+    @field_validator("currency")
+    @classmethod
+    def _valid_currency(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Z]{3}", value):
+            raise ValueError("instrument currency must be a three-letter ISO code")
+        return value
+
 
 class Candle(BaseModel):
     """A complete OHLCV candle with an explicit UTC observation time."""

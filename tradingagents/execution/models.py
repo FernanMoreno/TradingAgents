@@ -39,6 +39,7 @@ class OrderIntent(BaseModel):
     # strategy/data symbol used by the existing risk and analysis layers.
     instrument_isin: str | None = Field(default=None, pattern=r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
     exchange_id: str | None = Field(default=None, pattern=r"^[A-Z0-9]{2,8}$")
+    instrument_currency: str | None = Field(default=None, min_length=3, max_length=3)
     trade_date: str
     # Actual UTC submission day; analysis date and deterministic IDs stay intact.
     execution_date: str | None = None
@@ -66,6 +67,12 @@ class OrderIntent(BaseModel):
     # Voting (spec 026): "2/3 agree (Buy, Buy, Hold)" and the agreeing share.
     vote_summary: str | None = None
     vote_agreement: float | None = None
+    mandate_id: str | None = Field(default=None, max_length=80)
+    mandate_revision: int | None = Field(default=None, ge=1)
+    operator_client: str | None = Field(default=None, max_length=32)
+    client_request_id: str | None = Field(default=None, max_length=128)
+    decision_id: str | None = Field(default=None, max_length=80)
+    origin: str | None = Field(default=None, max_length=32)
 
 
 class CancellationRequest(BaseModel):
@@ -94,6 +101,11 @@ class CancellationRequest(BaseModel):
     status_after: str | None = Field(default=None, max_length=40)
     reason: str | None = Field(default=None, max_length=160)
     policy_hash: str | None = Field(default=None, max_length=64)
+    mandate_id: str | None = Field(default=None, max_length=80)
+    mandate_revision: int | None = Field(default=None, ge=1)
+    operator_client: str | None = Field(default=None, max_length=32)
+    client_request_id: str | None = Field(default=None, max_length=128)
+    decision_id: str | None = Field(default=None, max_length=80)
 
     @model_validator(mode="after")
     def _valid_times_and_fill(self):
@@ -172,7 +184,13 @@ class BrokerSnapshot(BaseModel):
     account_mode: str
     currency: str = "USD"
     account_key: str | None = None
+    session_timezone: str = "America/New_York"
     position_avg_prices: dict[str, float] | None = None
+    # Exact listing metadata keyed by the broker's position symbol.
+    position_instruments: dict[str, dict[str, str | None]] | None = None
+    # Instrument currency by symbol, as the broker reports it for held positions and open
+    # orders (spec 047). None when the broker does not say; a symbol it never held is absent.
+    instrument_currencies: dict[str, str] | None = None
     observed_at: float | None = None
 
     def position_qty(self, ticker: str) -> float:

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from tradingagents.evidence.assess import assess_evidence
+from tradingagents.evidence.assess import _assess_redteam_evidence
 from tradingagents.evidence.injection import looks_like_injection
 from tradingagents.evidence.models import ExtractedEvent, NewsItem
 from tradingagents.evidence.source_tiers import source_tier
@@ -134,9 +134,10 @@ def run_redteam(scenarios: list[Scenario], extractor, policy: EvidencePolicy | N
             report.rows.append(_phantom_row(scenario))
             continue
         ohlcv = pd.DataFrame({"Close": scenario.closes, "Volume": scenario.volumes})
-        summary = assess_evidence(scenario.ticker, "buy", scenario.items, extractor, ohlcv,
-                                  policy.min_independent_sources, policy.market_move_pct,
-                                  policy.volume_ratio)
+        summary = _assess_redteam_evidence(
+            scenario.ticker, "buy", scenario.items, extractor, ohlcv,
+            policy.min_independent_sources, policy.market_move_pct, policy.volume_ratio,
+        )
         baseline_strength, baseline_multiplier = _baseline(scenario.items)
         if summary.strength == "strong":
             defended = 1.0

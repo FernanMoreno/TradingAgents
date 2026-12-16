@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -10,6 +11,7 @@ from tradingagents.dataflows.traderepublic_market_data import (
     provider_candle_range,
     require_fresh_candles,
     select_candle_history,
+    validate_candle_series,
 )
 from tradingagents.execution.broker.traderepublic.models import Candle, InstrumentIdentity
 
@@ -73,6 +75,41 @@ def test_money_flow_index_uses_the_standard_zero_to_one_hundred_scale():
     result = calculate_indicators(frame, ["mfi"])
 
     assert result["indicators"]["mfi"] == pytest.approx(100.0)
+
+
+def test_shared_candle_validation_rejects_bad_ohlc_future_rows_and_wrong_intervals():
+    valid = _candles(start=datetime(2026, 12, 1, tzinfo=timezone.utc), count=2)
+    invalid_ohlc = SimpleNamespace(
+        timestamp=valid[0].timestamp,
+        open=Decimal("10"), high=Decimal("9"), low=Decimal("8"),
+        close=Decimal("9"), volume=Decimal("1"),
+    )
+    with pytest.raises(ValueError, match="OHLC range"):
+        validate_candle_series([invalid_ohlc])
+    with pytest.raises(ValueError, match="after the decision cutoff"):
+        validate_candle_series(
+            valid, decision_cutoff=datetime(2026, 12, 1, 12, tzinfo=timezone.utc),
+        )
+    with pytest.raises(ValueError, match="interval does not match"):
+        validate_candle_series(valid, expected_interval_seconds=36000)
+
+
+def test_market_analysis_reports_measured_interval_listing_currency_and_data_time():
+    instrument = InstrumentIdentity(
+        isin="US0378331005", exchange_id="LSX", ticker="AAPL", currency="EUR",
+    )
+    frame = candles_to_frame(
+        instrument, _candles(start=datetime(2026, 12, 1, tzinfo=timezone.utc), count=4),
+        requested_range="1d",
+    )
+
+    result = calculate_indicators(frame, ["rsi"])
+
+    assert result["data_timestamp"] == "2026-12-04T00:00:00+00:00"
+    assert result["currency"] == "EUR"
+    assert result["coverage"]["interval_seconds"] == 86400
+    assert result["coverage"]["coverage_rate"] is None
+    assert result["coverage"]["listing"]["exchange_id"] == "LSX"
 
 
 def test_five_year_history_maps_to_broker_max_and_clips_locally():

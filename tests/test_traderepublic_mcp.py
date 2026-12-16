@@ -48,10 +48,10 @@ class StubService:
     def request_order(self, **kwargs):
         return {"state": "pending_approval", "intent_id": "intent-test"}
 
-    def request_cancel_order(self, order_id):
+    def request_cancel_order(self, order_id, **_kwargs):
         return {"state": "pending_approval", "request_id": "cancel-test", "order_id": order_id}
 
-    def decision_context(self, candidate_isins=None):
+    def decision_context(self, candidate_isins=None, **_kwargs):
         return {"candidate_isins": candidate_isins or [], "prior_records": []}
 
     def record_decision(self, record):
@@ -69,19 +69,28 @@ def test_mcp_exposes_reads_and_stages_orders_and_cancellations_without_dispatch_
             "tr_quote", "tr_candles", "tr_analyze", "tr_orders",
             "tr_preview_order", "tr_request_order", "tr_research_news",
             "tr_company_context", "tr_research_bundle", "tr_decision_context", "tr_record_decision",
-            "tr_request_cancel_order",
+            "tr_request_cancel_order", "tr_market_snapshot", "tr_wait_for_trigger",
         }
         by_name = {tool.name: tool for tool in tools}
         assert by_name["tr_account_snapshot"].annotations.readOnlyHint is True
         assert by_name["tr_research_news"].annotations.readOnlyHint is True
         assert by_name["tr_company_context"].annotations.readOnlyHint is True
         assert by_name["tr_research_bundle"].annotations.readOnlyHint is True
+        bundle_schema = by_name["tr_research_bundle"].inputSchema
+        assert "include_history" in bundle_schema["properties"]
+        assert "include_portfolio_context" in bundle_schema["properties"]
         assert by_name["tr_request_order"].annotations.readOnlyHint is False
         assert "allow_live_auto" in by_name["tr_request_order"].description
         assert by_name["tr_request_order"].annotations.destructiveHint is True
         assert by_name["tr_decision_context"].annotations.readOnlyHint is True
         assert by_name["tr_record_decision"].annotations.readOnlyHint is False
         assert by_name["tr_request_cancel_order"].annotations.readOnlyHint is False
+        cancel_schema = by_name["tr_request_cancel_order"].inputSchema
+        assert {"client_request_id", "decision_id", "mandate_id"} <= set(
+            cancel_schema["properties"]
+        )
+        assert by_name["tr_market_snapshot"].annotations.readOnlyHint is True
+        assert by_name["tr_wait_for_trigger"].annotations.readOnlyHint is True
         decision_schema = json.dumps(by_name["tr_record_decision"].inputSchema)
         assert "invalidation_conditions" in decision_schema
         assert '"as_of"' not in decision_schema
@@ -106,7 +115,7 @@ def test_mcp_exposes_reads_and_stages_orders_and_cancellations_without_dispatch_
                 "decision_id": "d-1", "instruments": [], "action": "hold",
                 "thesis_summary": "Hold until new dated evidence changes the thesis.",
                 "invalidation_conditions": [],
-                "evidence_refs": [], "order_refs": [], "outcome": "not_applicable",
+                "evidence_refs": [],
             },
         })
         cancellation = await server.call_tool("tr_request_cancel_order", {"order_id": "order-1"})
@@ -215,8 +224,6 @@ def test_mcp_record_decision_joins_known_summary_continuation():
                 "thesis_summary2": "Continuation of thesis.",
                 "invalidation_conditions": [],
                 "evidence_refs": [],
-                "order_refs": [],
-                "outcome": "not_applicable",
             },
         })
 
@@ -280,9 +287,55 @@ def test_analyze_tool_description_lists_supported_indicator_names():
     description = asyncio.run(scenario())
 
     assert "Supported indicator names:" in description
+
+
+def test_mcp_errors_are_typed_and_secret_safe():
+    class FailedService(StubService):
+        def account_snapshot(self):
+            raise RuntimeError("credential=secret-marker broker-body=private")
+
+    server = create_server(FailedService())
+
+    async def call():
+        with pytest.raises(ToolError) as caught:
+            await server.call_tool("tr_account_snapshot", {})
+        return str(caught.value)
+
+    message = asyncio.run(call())
+    assert "tr_error:v1:internal_error:" in message
+    assert "correlation ID" in message
+    assert "secret-marker" not in message
+    assert "private" not in message
+
+
+def test_operator_tiers_match_manifest_and_analyze_hides_request_tools():
+    from tradingagents.evaluation.operator_manifest import load_operator_manifest
+
+    manifest_path = __import__("pathlib").Path(__file__).resolve().parents[1] / "docs" / "tr-operator-manifest.json"
+    checked_in = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = load_operator_manifest()
+    assert checked_in == manifest
+
+    async def names(server):
+        return {tool.name for tool in await server.list_tools()}
+
+    assert asyncio.run(names(create_server(StubService(), operator_tier="analyze"))) == set(
+        manifest["tiers"]["analyze"]
+    )
+    assert asyncio.run(names(create_server(StubService(), operator_tier="stage"))) == set(
+        manifest["tiers"]["stage"]
+    )
+    with pytest.raises(RuntimeError, match="server name"):
+        create_server(StubService(), server_name="trade_republic")
+    tool_descriptions = asyncio.run(names_with_descriptions(create_server(StubService())))
+    description = tool_descriptions["tr_analyze"]
     assert all(name in description for name in SUPPORTED_INDICATORS)
     assert "MFI is returned on a 0–100 scale" in description
     assert "sma_50" not in description
+
+
+async def names_with_descriptions(server):
+    return {tool.name: tool.description for tool in await server.list_tools()}
 
 
 def test_candle_tool_schema_advertises_supported_ranges():

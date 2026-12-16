@@ -110,6 +110,30 @@ def test_context_excludes_future_records_and_marks_stale_records():
     assert "future" in selected["omitted_ids"]
 
 
+def test_context_attaches_only_available_server_evaluation_results():
+    result = {
+        "decision_id": "available",
+        "available_as_of": _NOW.isoformat().replace("+00:00", "Z"),
+        "environment": "shadow",
+        "execution_status": "partially_filled",
+    }
+    future = {
+        "decision_id": "future-result",
+        "available_as_of": (_NOW + timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+        "environment": "shadow",
+        "execution_status": "filled",
+    }
+    selected = select_decision_records(
+        [_record("available"), _record("future-result")],
+        decision_time=_NOW,
+        execution_results=[result, future],
+    )
+
+    rows = {item["decision_id"]: item for item in selected["records"]}
+    assert rows["available"]["execution_result"] == result
+    assert "execution_result" not in rows["future-result"]
+
+
 def test_context_selection_is_relevant_deterministic_and_within_server_budget():
     records = [
         _record("unrelated-new", as_of=_NOW - timedelta(days=1), isin=_SAP),
@@ -175,10 +199,17 @@ def test_agent_record_has_explicit_invalidation_and_server_owned_provenance():
         thesis_summary="Buy only while the dated earnings catalyst supports growth.",
         invalidation_conditions=["Close below the 200-day average on elevated volume."],
         evidence_refs=[],
-        order_refs=[],
     )
 
     assert supplied.invalidation_conditions[0].startswith("Close below")
     assert not {"as_of", "created_at", "source_fingerprint"}.intersection(
         DecisionRecordInput.model_json_schema()["properties"]
     )
+    assert not {"order_refs", "outcome"}.intersection(
+        DecisionRecordInput.model_json_schema()["properties"]
+    )
+    for field, value in (("order_refs", [{"order_id": "client-order", "status": "filled",
+                                           "observed_at": "2026-12-14T10:00:00Z"}]),
+                         ("outcome", "filled")):
+        with pytest.raises(ValidationError):
+            DecisionRecordInput.model_validate({**supplied.model_dump(), field: value})

@@ -157,3 +157,21 @@ def normalize_symbol(raw: str) -> str:
 def is_yahoo_safe(symbol: str) -> bool:
     """True when ``symbol`` only contains characters Yahoo symbols use."""
     return bool(symbol) and _YAHOO_SAFE.fullmatch(symbol) is not None
+
+
+def resolve_benchmark(ticker: str, benchmark_ticker: str | None, benchmark_map: dict[str, str]) -> str:
+    """The benchmark symbol alpha is measured against for ``ticker``.
+
+    An explicit ``benchmark_ticker`` wins (resolved like any symbol); otherwise the
+    exchange suffix picks the regional index, and anything unrecognised, including
+    US tickers with dots like ``BRK.B``, falls back to the empty-suffix entry
+    (SPY by default). Shared by the analysis graph and the paper evaluation so
+    both score a decision against the same market.
+    """
+    if benchmark_ticker:
+        return normalize_symbol(benchmark_ticker)
+    ticker_upper = normalize_symbol(ticker)
+    for suffix, benchmark in benchmark_map.items():
+        if suffix and ticker_upper.endswith(suffix.upper()):
+            return benchmark
+    return benchmark_map.get("", "SPY")

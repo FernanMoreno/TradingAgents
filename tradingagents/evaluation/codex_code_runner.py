@@ -7,35 +7,23 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
+
+from tradingagents.evaluation.operator_manifest import load_operator_manifest
+from tradingagents.evaluation.process_stream import JsonlProcessError, stream_jsonl_process
 
 
 class CodexRunnerError(RuntimeError):
     """The configured Codex invocation could not complete safely."""
 
 
-_TOOL_NAMES = (
-    "tr_account_snapshot",
-    "tr_watchlists",
-    "tr_search",
-    "tr_instrument",
-    "tr_quote",
-    "tr_candles",
-    "tr_analyze",
-    "tr_research_news",
-    "tr_company_context",
-    "tr_research_bundle",
-    "tr_orders",
-    "tr_decision_context",
-    "tr_record_decision",
-    "tr_preview_order",
-    "tr_request_order",
-    "tr_request_cancel_order",
-)
+_MANIFEST = load_operator_manifest()
+_TOOL_NAMES = tuple(_MANIFEST["tools"])
+_SIMULATION_SERVER = _MANIFEST["servers"]["simulation"]
 _USAGE_FIELDS = (
     "input_tokens",
     "cached_input_tokens",
@@ -102,15 +90,11 @@ def _sanitized_environment() -> dict[str, str]:
 
 
 def _operator_instructions(root: Path) -> str:
-    path = root / ".claude" / "agents" / "traderepublic_operator.md"
+    path = root / "docs" / "traderepublic_operator.md"
     try:
         content = path.read_text(encoding="utf-8")
     except OSError:
         return "Actúa como gestor independiente y usa solo los datos disponibles del MCP simulado."
-    if content.startswith("---"):
-        parts = content.split("---", 2)
-        if len(parts) == 3:
-            content = parts[2]
     return content.strip()
 
 
@@ -138,12 +122,23 @@ def _safe_item_type(value: Any) -> str:
     return safe[:64] or "unknown"
 
 
-def _summarize_stream(stdout: str) -> dict[str, Any]:
-    final = None
-    usage = None
-    provider_model_id = None
-    tool_calls: list[dict[str, Any]] = []
-    for line in stdout.splitlines():
+class _CodexStreamParser:
+    def __init__(self, progress_callback=None, server_name: str = _SIMULATION_SERVER):
+        self.final = None
+        self.usage = None
+        self.provider_model_id = None
+        self.tool_calls: list[dict[str, Any]] = []
+        self.pending_calls: dict[str, float] = {}
+        self.progress_callback = progress_callback
+        self.server_name = server_name
+
+    def _progress(self, event_type: str, **fields: Any) -> None:
+        if self.progress_callback is None:
+            return
+        with suppress(Exception):
+            self.progress_callback({"type": event_type, **fields})
+
+    def consume(self, line: str) -> None:
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
@@ -159,17 +154,23 @@ def _summarize_stream(stdout: str) -> dict[str, Any]:
             if item_type in {"reasoning", "todo_list"}:
                 # Codex emits these non-action metadata items in JSON mode. Never
                 # retain their contents in the simulation trace or final response.
-                continue
+                return
             if item_type == "agent_message":
                 if event_type == "item.completed":
                     text = item.get("text")
                     if isinstance(text, str):
-                        final = text
+                        self.final = text
             elif item_type == "mcp_tool_call":
                 server = item.get("server")
                 tool = item.get("tool")
-                if server != "trade_republic" or tool not in _TOOL_NAMES:
+                if server != self.server_name or tool not in _TOOL_NAMES:
                     raise CodexRunnerError("Codex attempted an unexpected tool event")
+                identifier = item.get("id")
+                safe_name = f"mcp__{self.server_name}__{tool}"
+                if event_type == "item.started":
+                    if isinstance(identifier, str):
+                        self.pending_calls[identifier] = time.monotonic()
+                    self._progress("tool_started", tool=safe_name)
                 if event_type == "item.completed":
                     status = item.get("status")
                     if not isinstance(status, str) or status not in {"completed", "failed"}:
@@ -181,34 +182,54 @@ def _summarize_stream(stdout: str) -> dict[str, Any]:
                     arguments = item.get("arguments", {})
                     if not isinstance(arguments, dict):
                         raise CodexRunnerError("Codex returned invalid MCP arguments")
-                    tool_calls.append({
-                        "name": f"mcp__trade_republic__{tool}",
+                    elapsed = self.pending_calls.pop(identifier, None) if isinstance(identifier, str) else None
+                    summary = {
+                        "name": safe_name,
                         "status": status,
                         "input": _jsonable(arguments),
                         "result_sha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
                         "result_characters": len(rendered),
-                    })
+                    }
+                    if elapsed is not None:
+                        summary["duration_seconds"] = max(0.0, time.monotonic() - elapsed)
+                    self.tool_calls.append(summary)
+                    progress_fields = {
+                        "tool": safe_name,
+                        "status": status,
+                        "tool_count": len(self.tool_calls),
+                    }
+                    if elapsed is not None:
+                        progress_fields["duration_seconds"] = summary["duration_seconds"]
+                    self._progress("tool_completed", **progress_fields)
             else:
                 raise CodexRunnerError(
                     "Codex emitted an unexpected tool event "
                     f"(item type {_safe_item_type(item_type)})"
                 )
         elif event_type == "turn.completed":
-            usage = _usage(event.get("usage"))
+            self.usage = _usage(event.get("usage"))
             model_id = event.get("model")
             if isinstance(model_id, str) and model_id.strip():
-                provider_model_id = model_id.strip()
+                self.provider_model_id = model_id.strip()
         elif event_type in {"turn.failed", "error"}:
             raise CodexRunnerError("Codex evaluation turn failed")
 
-    return {
-        "response": str(final or ""),
-        "cost_usd": None,
-        "cost_reported": False,
-        "usage": usage,
-        "tool_calls": tool_calls,
-        "provider_model_id": provider_model_id,
-    }
+    def result(self) -> dict[str, Any]:
+        return {
+            "response": str(self.final or ""),
+            "cost_usd": None,
+            "cost_reported": False,
+            "usage": self.usage,
+            "tool_calls": self.tool_calls,
+            "provider_model_id": self.provider_model_id,
+        }
+
+
+def _summarize_stream(stdout: str) -> dict[str, Any]:
+    parser = _CodexStreamParser()
+    for line in stdout.splitlines():
+        parser.consume(line)
+    return parser.result()
 
 
 class CodexCodeRunner:
@@ -231,6 +252,7 @@ class CodexCodeRunner:
         model: str = "gpt-6-luna",
         effort: str = "high",
         max_budget_usd: float | None = None,
+        progress_callback=None,
     ) -> dict[str, Any]:
         if max_budget_usd is not None:
             raise CodexRunnerError("Codex runner does not accept a USD cost ceiling")
@@ -247,7 +269,8 @@ class CodexCodeRunner:
         _write_private_text(instructions_path, _operator_instructions(root) + "\n")
 
         mcp_args = [
-            "-m", "tradingagents.traderepublic_sim_mcp_server",
+            "-m", "tradingagents.mcp_launcher",
+            "tradingagents.traderepublic_sim_mcp_server",
             "--scenario", str(scenario),
             "--blind",
             "--as-of", as_of,
@@ -260,7 +283,7 @@ class CodexCodeRunner:
             value for value in (str(root), os.environ.get("PYTHONPATH", "")) if value
         )
         mcp_config = (
-            "mcp_servers.trade_republic={"
+            f"mcp_servers.{_SIMULATION_SERVER}={{"
             f" command = {json.dumps(sys.executable)},"
             f" args = {json.dumps(mcp_args)},"
             f" cwd = {json.dumps(str(root))},"
@@ -291,7 +314,7 @@ class CodexCodeRunner:
         for feature in _DISABLED_FEATURES:
             command.extend(("--disable", feature))
         for setting in (
-            f"mcp_servers.trade_republic={mcp_config.split('=', 1)[1]}",
+            f"mcp_servers.{_SIMULATION_SERVER}={mcp_config.split('=', 1)[1]}",
             f"model_reasoning_effort={json.dumps(effort)}",
             f"model_instructions_file={json.dumps(str(instructions_path))}",
             'approval_policy="never"',
@@ -305,25 +328,29 @@ class CodexCodeRunner:
             command.extend(("--config", setting))
         command.append(prompt)
 
-        started = time.monotonic()
+        parser = _CodexStreamParser(progress_callback, _SIMULATION_SERVER)
+
+        def heartbeat(elapsed: float) -> None:
+            if progress_callback is None:
+                return
+            with suppress(Exception):
+                progress_callback({"type": "turn_running", "elapsed_seconds": elapsed})
+
         try:
-            completed = subprocess.run(
+            outcome = stream_jsonl_process(
                 command,
                 cwd=step_dir,
                 env=_sanitized_environment(),
-                text=True,
-                capture_output=True,
-                timeout=self.timeout_seconds,
-                check=False,
+                timeout_seconds=self.timeout_seconds,
+                on_line=parser.consume,
+                on_heartbeat=heartbeat,
             )
-        except subprocess.TimeoutExpired:
-            raise CodexRunnerError("Codex evaluation turn timed out") from None
-        except OSError as exc:
-            raise CodexRunnerError(f"Codex CLI could not be started ({type(exc).__name__})") from None
-        duration = time.monotonic() - started
-        result = _summarize_stream(completed.stdout)
-        if completed.returncode != 0:
-            raise CodexRunnerError(f"Codex evaluation turn failed (exit {completed.returncode})")
+        except JsonlProcessError as exc:
+            raise CodexRunnerError(f"Codex {exc}") from None
+        result = parser.result()
+        duration = outcome.duration_seconds
+        if outcome.returncode != 0:
+            raise CodexRunnerError(f"Codex evaluation turn failed (exit {outcome.returncode})")
         if not result["response"]:
             raise CodexRunnerError("Codex returned no final response")
         return {

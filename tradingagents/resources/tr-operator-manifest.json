@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "result_schema_versions": {
+    "tr_research_news": 2,
+    "tr_research_bundle": 2,
+    "tr_decision_context": 2
+  },
+  "servers": {
+    "live": "tradingagents-traderepublic",
+    "simulation": "tradingagents-traderepublic-simulation",
+    "shadow": "tradingagents-traderepublic-shadow"
+  },
+  "tools": [
+    "tr_account_snapshot",
+    "tr_watchlists",
+    "tr_search",
+    "tr_instrument",
+    "tr_quote",
+    "tr_candles",
+    "tr_analyze",
+    "tr_research_news",
+    "tr_company_context",
+    "tr_research_bundle",
+    "tr_orders",
+    "tr_decision_context",
+    "tr_record_decision",
+    "tr_preview_order",
+    "tr_request_order",
+    "tr_request_cancel_order",
+    "tr_market_snapshot",
+    "tr_wait_for_trigger"
+  ],
+  "tiers": {
+    "analyze": [
+      "tr_account_snapshot",
+      "tr_watchlists",
+      "tr_search",
+      "tr_instrument",
+      "tr_quote",
+      "tr_candles",
+      "tr_analyze",
+      "tr_research_news",
+      "tr_company_context",
+      "tr_research_bundle",
+      "tr_orders",
+      "tr_decision_context",
+      "tr_record_decision",
+      "tr_preview_order",
+      "tr_market_snapshot",
+      "tr_wait_for_trigger"
+    ],
+    "stage": [
+      "tr_account_snapshot",
+      "tr_watchlists",
+      "tr_search",
+      "tr_instrument",
+      "tr_quote",
+      "tr_candles",
+      "tr_analyze",
+      "tr_research_news",
+      "tr_company_context",
+      "tr_research_bundle",
+      "tr_orders",
+      "tr_decision_context",
+      "tr_record_decision",
+      "tr_preview_order",
+      "tr_request_order",
+      "tr_request_cancel_order",
+      "tr_market_snapshot",
+      "tr_wait_for_trigger"
+    ],
+    "live_auto_bounded": [
+      "tr_account_snapshot",
+      "tr_watchlists",
+      "tr_search",
+      "tr_instrument",
+      "tr_quote",
+      "tr_candles",
+      "tr_analyze",
+      "tr_research_news",
+      "tr_company_context",
+      "tr_research_bundle",
+      "tr_orders",
+      "tr_decision_context",
+      "tr_record_decision",
+      "tr_preview_order",
+      "tr_request_order",
+      "tr_request_cancel_order",
+      "tr_market_snapshot",
+      "tr_wait_for_trigger"
+    ]
+  },
+  "client_environment_names": ["HOME", "PATH", "LANG"],
+  "server_environment_names": [
+    "TRADINGAGENTS_EXEC_HOME",
+    "TRADINGAGENTS_MCP_TIER",
+    "TRADINGAGENTS_TR_SESSION_STORE",
+    "TRADINGAGENTS_TR_PHONE",
+    "TRADINGAGENTS_TR_EXCHANGE",
+    "TRADINGAGENTS_MCP_CLIENT"
+  ]
+}

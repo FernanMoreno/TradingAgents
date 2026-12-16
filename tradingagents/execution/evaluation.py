@@ -12,15 +12,23 @@ import hashlib
 import json
 import math
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from statistics import mean
 
 import pandas as pd
 
-from tradingagents.execution.config import GoLiveCriteria, HardLimits, ProtectionPolicy
+from tradingagents.dataflows.symbol_utils import resolve_benchmark
+from tradingagents.execution.config import (
+    EvaluationCosts,
+    GoLiveCriteria,
+    HardLimits,
+    ProtectionPolicy,
+)
+from tradingagents.execution.evaluation_stats import mean_interval, wilson_interval
 from tradingagents.execution.models import (
     BrokerOrder,
     BrokerSnapshot,
@@ -28,8 +36,8 @@ from tradingagents.execution.models import (
     OrderIntent,
     OrderSide,
 )
+from tradingagents.execution.ratings import DIRECTION
 from tradingagents.execution.risk import TERMINAL_ORDER_STATUSES, risk_context
-from tradingagents.execution.voting import DIRECTION
 
 HORIZONS = (5, 20)
 BENCHMARK = "SPY"
@@ -63,35 +71,234 @@ class DecisionRecord:
     voted: bool = False
     run_id: str | None = None
     account_mode: str | None = None
+    decision_id: str | None = None
+    account_key: str | None = None
+    instrument_isin: str | None = None
+    exchange_id: str | None = None
+    instrument_currency: str | None = None
+    benchmark: str | None = None
+    observed_at: float | None = None
+    audit_seq: int | None = None
+    join_ambiguity: str | None = None
 
 
-def collect_decisions(events: list[dict], intents: list[OrderIntent]) -> list[DecisionRecord]:
-    """One record per ticker and day, the last one audited."""
-    sent = {(i.ticker, i.trade_date, i.run_id) for i in intents if i.state in _SENT and i.mode == "paper"}
-    records: dict[tuple[str, str], DecisionRecord] = {}
-    for event in events:
+def collect_decisions(events: list[dict], intents: list[OrderIntent], *,
+                      available_as_of: float | None = None) -> list[DecisionRecord]:
+    """Keep every audited intraday decision; daily collapse belongs to projection."""
+    intent_by_id = {i.intent_id: i for i in intents}
+    sent = {(i.ticker, i.trade_date, i.run_id) for i in intents
+            if i.state in _SENT and i.mode == "paper"}
+    sent_intent_ids = {
+        event.get("intent_id") for event in events
+        if event.get("type") in {"submitting", "submitted", "unknown_result"}
+        and isinstance(event.get("intent_id"), str)
+        and (available_as_of is None or _audit_timestamp(event.get("at")) is None
+             or _audit_timestamp(event.get("at")) <= available_as_of)
+    }
+    counts: Counter[str] = Counter()
+    records: list[DecisionRecord] = []
+    for event in sorted(events, key=_audit_order):
+        event_at = _audit_timestamp(event.get("at"))
+        if available_as_of is not None and event_at is not None and event_at > available_as_of:
+            continue
         p = event["payload"]
         if event["type"] not in ("vote", "decision") or not p.get("trade_date") or not p.get("ticker"):
             continue
-        if p.get("account_mode") == "live":
-            continue
-        key = (p["ticker"], p["trade_date"])
-        run_id, mode = p.get("run_id"), p.get("account_mode")
-        was_sent = (*key, run_id) in sent if run_id else any(s[:2] == key for s in sent)
+        run_id = p.get("run_id")
+        linked = _decision_intents(event, p, intents, intent_by_id)
+        modes = {item.mode for item in linked}
+        event_mode = p.get("account_mode") or p.get("mode")
+        mode_values = modes | ({event_mode} if event_mode else set())
+        mode = event_mode
+        if mode is None and len(modes) == 1:
+            mode = next(iter(modes))
+        account_key = p.get("account_key")
+        account_keys = _decision_account_keys(event, linked, events)
+        if account_key is not None:
+            account_keys.add(account_key)
+        if account_key is None and len(account_keys) == 1:
+            account_key = next(iter(account_keys))
+        identity = _decision_identity(p, linked)
+        ambiguity = ("incompatible_mode" if len(mode_values) > 1 else
+                     "incompatible_account" if len(account_keys) > 1 else
+                     "listing_collision" if identity[3] else None)
+        decision_id = p.get("decision_id")
+        if not isinstance(decision_id, str) or not decision_id:
+            seq = event.get("seq")
+            decision_id = f"audit:{seq}" if type(seq) is int else None
+        if decision_id is None:
+            canonical = json.dumps(p, sort_keys=True, default=str, separators=(",", ":"))
+            digest = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+            counts[digest] += 1
+            decision_id = f"legacy:{digest}:{counts[digest]}"
+        was_sent = any(
+            item.mode == "paper" and (
+                item.intent_id in sent_intent_ids or
+                (available_as_of is None and item.state in _SENT)
+            ) for item in linked
+        )
+        if not was_sent and available_as_of is None:
+            was_sent = ((p["ticker"], p["trade_date"], run_id) in sent
+                        if run_id else any(s[:2] == (p["ticker"], p["trade_date"]) for s in sent))
+        observed_at = _audit_timestamp(event.get("at"))
+        seq = event.get("seq") if type(event.get("seq")) is int else None
         if event["type"] == "vote":
             runs = p.get("runs") or []
             direction = p.get("result")
-            records[key] = DecisionRecord(
+            records.append(DecisionRecord(
                 p["ticker"], p["trade_date"], direction, p.get("summary", ""), was_sent,
                 p.get("config_tag", ""), voted=True,
                 agreement=(p.get("agreeing", 0) / len(runs)) if runs else 0.0,
-                run_id=run_id, account_mode=mode)
+                run_id=run_id, account_mode=mode, decision_id=decision_id,
+                account_key=account_key, instrument_isin=identity[0], exchange_id=identity[1],
+                instrument_currency=identity[2], benchmark=_decision_benchmark(p),
+                observed_at=observed_at, audit_seq=seq, join_ambiguity=ambiguity))
         elif not p.get("vote"):
             rating = p.get("rating") or ""
-            records[key] = DecisionRecord(p["ticker"], p["trade_date"], DIRECTION.get(rating), rating,
-                                          was_sent, p.get("config_tag", ""),
-                                          run_id=run_id, account_mode=mode)
-    return list(records.values())
+            records.append(DecisionRecord(p["ticker"], p["trade_date"], DIRECTION.get(rating), rating,
+                                           was_sent, p.get("config_tag", ""), run_id=run_id,
+                                           account_mode=mode, decision_id=decision_id,
+                                           account_key=account_key, instrument_isin=identity[0],
+                                           exchange_id=identity[1], instrument_currency=identity[2],
+                                           benchmark=_decision_benchmark(p), observed_at=observed_at,
+                                           audit_seq=seq, join_ambiguity=ambiguity))
+    return records
+
+
+def _audit_order(event: dict) -> tuple[int, float, str, str]:
+    seq = event.get("seq")
+    p = event.get("payload") or {}
+    return (seq if type(seq) is int else -1, _audit_timestamp(event.get("at")) or 0.0,
+            str(p.get("run_id") or ""), str(p.get("decision_id") or ""))
+
+
+def _audit_timestamp(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.timestamp()
+    return None
+
+
+def _decision_intents(event: dict, payload: dict, intents: list[OrderIntent], by_id: dict) -> list[OrderIntent]:
+    intent_id = event.get("intent_id") or payload.get("intent_id")
+    if isinstance(intent_id, str) and intent_id in by_id:
+        return [by_id[intent_id]]
+    decision_id = payload.get("decision_id")
+    if decision_id:
+        linked = [i for i in intents if i.decision_id == decision_id]
+        if linked:
+            return linked
+    run_id = payload.get("run_id")
+    if not run_id:
+        return []
+    candidates = [i for i in intents if i.run_id == run_id and i.ticker == payload.get("ticker")
+                  and i.trade_date == payload.get("trade_date")]
+    mode = payload.get("account_mode") or payload.get("mode")
+    if mode is not None:
+        return [item for item in candidates if item.mode == mode]
+    return candidates
+
+
+def _decision_account_keys(event: dict, linked: list[OrderIntent], events: list[dict]) -> set[str]:
+    ids = {item.intent_id for item in linked}
+    keys: set[str] = set()
+    for candidate in events:
+        if candidate.get("intent_id") not in ids:
+            continue
+        payload = candidate.get("payload") or {}
+        key = payload.get("account_key") or (payload.get("snapshot") or {}).get("account_key")
+        if isinstance(key, str) and key:
+            keys.add(key)
+    payload = event.get("payload") or {}
+    key = payload.get("account_key")
+    if isinstance(key, str) and key:
+        keys.add(key)
+    return keys
+
+
+def _decision_identity(payload: dict, linked: list[OrderIntent]
+                       ) -> tuple[str | None, str | None, str | None, bool]:
+    values = (
+        payload.get("instrument_isin") or payload.get("isin"),
+        payload.get("exchange_id"),
+        payload.get("instrument_currency") or payload.get("currency"),
+    )
+    fields = tuple(
+        ({values[index]} if values[index] else set()) |
+        {getattr(item, name) for item in linked if getattr(item, name)}
+        for index, name in enumerate(("instrument_isin", "exchange_id", "instrument_currency"))
+    )
+    ambiguous = any(len(field) > 1 for field in fields)
+    identity = tuple(next(iter(field)) if len(field) == 1 else None for field in fields)
+    return (*identity, ambiguous)
+
+
+def _decision_benchmark(payload: dict) -> str | None:
+    value = payload.get("benchmark") or payload.get("benchmark_ticker")
+    return value.strip().upper() if isinstance(value, str) and value.strip() else None
+
+
+def project_daily_decisions(
+    records: list[DecisionRecord], *, decision_cutoff: date | None = None,
+    available_as_of: float | None = None,
+) -> dict[str, list]:
+    """Version-1 go-live projection; preserve raw records and explain excluded joins."""
+    grouped: dict[tuple[str, str], list[DecisionRecord]] = defaultdict(list)
+    excluded: list[dict[str, str]] = []
+    for record in records:
+        if decision_cutoff is not None and record.date > decision_cutoff.isoformat():
+            excluded.append({"decision_id": record.decision_id or "", "reason": "after_decision_cutoff"})
+            continue
+        if (available_as_of is not None and record.observed_at is not None
+                and record.observed_at > available_as_of):
+            excluded.append({"decision_id": record.decision_id or "", "reason": "not_yet_available"})
+            continue
+        if record.account_mode == "live" or record.account_mode == "shadow":
+            excluded.append({"decision_id": record.decision_id or "", "reason": "non_paper_mode"})
+            continue
+        grouped[(record.ticker, record.date)].append(record)
+
+    projected: list[DecisionRecord] = []
+    for key in sorted(grouped):
+        candidates = grouped[key]
+        ambiguous = next((r.join_ambiguity for r in candidates if r.join_ambiguity), None)
+        for label, attr in (("account", "account_key"), ("mode", "account_mode"),
+                            ("listing", None), ("benchmark", "benchmark")):
+            if attr is None:
+                identities = {(r.instrument_isin, r.exchange_id, r.instrument_currency)
+                              for r in candidates}
+                if len(identities) > 1:
+                    ambiguous = "listing_collision"
+                    break
+            elif len({getattr(r, attr) for r in candidates}) > 1:
+                ambiguous = f"incompatible_{label}"
+                break
+        if ambiguous is not None:
+            excluded.extend({"decision_id": r.decision_id or "", "reason": ambiguous}
+                            for r in candidates)
+            continue
+        last = max(candidates, key=_decision_order)
+        projected.append(last)
+        excluded.extend({"decision_id": r.decision_id or "", "reason": "superseded_by_daily_projection"}
+                        for r in candidates if r is not last)
+    projected.sort(key=lambda r: (r.date, r.ticker, _decision_order(r)))
+    excluded.sort(key=lambda row: (row["decision_id"], row["reason"]))
+    return {"records": projected, "excluded": excluded}
+
+
+def _decision_order(record: DecisionRecord) -> tuple[int, float, str, str]:
+    return (record.audit_seq if record.audit_seq is not None else -1,
+            record.observed_at if record.observed_at is not None else 0.0,
+            record.run_id or "", record.decision_id or "")
 
 
 def outcome(series: pd.Series | None, day: str, horizon: int) -> float | None:
@@ -104,12 +311,41 @@ def outcome(series: pd.Series | None, day: str, horizon: int) -> float | None:
     return float(series.iloc[start + horizon] / series.iloc[start] - 1)
 
 
-def _directional(direction: str | None, ret: float | None, base: float | None):
-    """(hit, excess) of a buy or sell decision, or (None, None) when not measurable."""
+def outcome_detail(close: pd.Series | None, open_: pd.Series | None, day: str, horizon: int,
+                   basis: str) -> tuple[float | None, str | None]:
+    """(return, None) over the horizon, or (None, reason) when it cannot be measured.
+
+    ``decision_close`` enters at the close of the decision date, a price no order can
+    get. ``next_open`` enters at the open of the first session after it and exits at
+    the same close, so the two differ by exactly the overnight gap.
+    """
+    if close is None or len(close) == 0:
+        return None, "no_price_series"
+    start = close.index.searchsorted(pd.Timestamp(day), side="right") - 1
+    if start < 0:
+        return None, "no_price_history"
+    if basis == "decision_close":
+        if start + horizon >= len(close):
+            return None, "horizon_not_reached"
+        return float(close.iloc[start + horizon] / close.iloc[start] - 1), None
+    if open_ is None or len(open_) == 0:
+        return None, "no_open_series"
+    if start + 1 >= len(close):
+        return None, "no_next_session"
+    if start + horizon >= len(close):
+        return None, "horizon_not_reached"
+    entry = open_.get(close.index[start + 1])
+    if entry is None or not math.isfinite(float(entry)) or float(entry) <= 0:
+        return None, "no_open_series"
+    return float(close.iloc[start + horizon] / float(entry) - 1), None
+
+
+def _directional(direction: str | None, ret: float | None, base: float | None, cost: float = 0.0):
+    """(hit, excess) of a buy or sell decision net of ``cost``, or (None, None) when not measurable."""
     if direction not in ("buy", "sell") or ret is None or base is None:
         return None, None
     sign = 1 if direction == "buy" else -1
-    return sign * ret > 0, sign * (ret - base)
+    return sign * ret - cost > 0, sign * (ret - base) - cost
 
 
 def _drawdown_pct(equities: list[float]) -> float | None:
@@ -139,7 +375,8 @@ def _legacy_breaches(intents: list[OrderIntent], uncovered: list[OrderIntent], l
 def _recorded_limits(payload: dict) -> HardLimits | None:
     try:
         limits = HardLimits.model_validate(payload.get("limits"))
-        return limits if all(math.isfinite(v) for v in limits.model_dump().values()) else None
+        values = [v for v in limits.model_dump().values() if v is not None]  # optional limits
+        return limits if all(math.isfinite(v) for v in values) else None
     except (ValueError, TypeError):
         return None
 
@@ -296,7 +533,7 @@ def _known_daily_loss(payload: dict) -> int:
         limits = HardLimits.model_validate(payload.get("limits"))
         loss = raw.get("day_pl")
         if (isinstance(loss, bool) or not isinstance(loss, (int, float)) or not math.isfinite(loss)
-                or not all(math.isfinite(v) for v in limits.model_dump().values())):
+                or not all(math.isfinite(v) for v in limits.model_dump().values() if v is not None)):
             return 0
         return int(loss <= -limits.allocated_capital * limits.max_daily_loss_pct / 100)
     except (ValueError, TypeError):
@@ -1004,27 +1241,56 @@ def _protection_metrics(events: list[dict], intents: list[OrderIntent]) -> dict:
             **_protection_stop_metrics(events, certificates, now)}
 
 
-def _metrics(records: list[DecisionRecord], close_of: Callable[[str], pd.Series | None]):
-    """Hit rate and excess return at each horizon for a set of decisions."""
+def _metrics(records: list[DecisionRecord], close_of: Callable[[str], pd.Series | None],
+             open_of: Callable[[str], pd.Series | None] | None = None, *,
+             entry_basis: str = "next_open", benchmark_of: Callable[[str], str] | None = None,
+             cost: float = 0.0, confidence: float = 0.90):
+    """Hit rate and excess return, with intervals, at each horizon for a set of decisions."""
     out = {}
-    cache: dict[str, pd.Series | None] = {}
+    closes: dict[str, pd.Series | None] = {}
+    opens: dict[str, pd.Series | None] = {}
+    benchmark_of = benchmark_of or (lambda _ticker: BENCHMARK)
 
-    def series(symbol):
-        if symbol not in cache:
-            cache[symbol] = close_of(symbol)
-        return cache[symbol]
+    def close_series(symbol):
+        if symbol not in closes:
+            closes[symbol] = close_of(symbol)
+        return closes[symbol]
 
+    def open_series(symbol):
+        if symbol not in opens:
+            opens[symbol] = open_of(symbol) if open_of is not None else None
+        return opens[symbol]
+
+    directional = [r for r in records if r.direction in ("buy", "sell")]
+    out["benchmarks"] = {r.ticker: benchmark_of(r.ticker) for r in directional}
     for horizon in HORIZONS:
-        hits, excess = [], []
-        for r in records:
-            hit, ex = _directional(r.direction, outcome(series(r.ticker), r.date, horizon),
-                                   outcome(series(BENCHMARK), r.date, horizon))
-            if hit is not None:
-                hits.append(hit)
-                excess.append(ex * 100)
+        hits, excess, skipped = [], [], Counter()
+        for r in directional:
+            ret, why = outcome_detail(close_series(r.ticker), open_series(r.ticker), r.date,
+                                      horizon, entry_basis)
+            if ret is None:
+                skipped[why] += 1
+                continue
+            bench = benchmark_of(r.ticker)
+            base, _ = outcome_detail(close_series(bench), open_series(bench), r.date, horizon,
+                                     entry_basis)
+            if base is None:
+                skipped["no_benchmark_series"] += 1
+                continue
+            hit, ex = _directional(r.direction, ret, base, cost)
+            hits.append(hit)
+            excess.append(ex * 100)
+        hit_interval = wilson_interval(sum(hits), len(hits), confidence)
+        excess_interval = mean_interval(excess, confidence)
         out[f"hit_rate_{horizon}d_pct"] = _pct(sum(hits), len(hits))
+        out[f"hit_rate_{horizon}d_ci_low_pct"] = hit_interval.low
+        out[f"hit_rate_{horizon}d_ci_high_pct"] = hit_interval.high
         out[f"avg_excess_return_{horizon}d_pct"] = mean(excess) if excess else None
+        out[f"avg_excess_return_{horizon}d_ci_low_pct"] = excess_interval.low
+        out[f"avg_excess_return_{horizon}d_ci_high_pct"] = excess_interval.high
         out[f"evaluated_{horizon}d"] = len(hits)
+        out[f"non_evaluable_{horizon}d"] = dict(sorted(skipped.items()))
+        out[f"interval_reason_{horizon}d"] = hit_interval.reason or excess_interval.reason
     return out
 
 
@@ -1044,6 +1310,7 @@ class Report:
 
     def to_markdown(self) -> str:
         m = self.metrics
+        title = "Paper + shadow evaluation" if m.get("evidence_scope") == "paper_plus_shadow" else "Paper evaluation"
         # Round presentation only. JSON and criterion values retain measured precision.
         def display(name, value):
             if isinstance(value, float):
@@ -1053,11 +1320,17 @@ class Report:
         def table_cell(value):
             return str(value).replace("|", "&#124;").replace("\n", "<br>")
 
-        lines = [f"# Paper evaluation — {'PASS' if self.passed else 'FAIL'} ({self.fingerprint})", "",
+        lines = [f"# {title} — {'PASS' if self.passed else 'FAIL'} ({self.fingerprint})", "",
                  f"Analysis period: {self.period.get('first')} to {self.period.get('last')}, "
                  f"{m['decisions']} decisions.",
                  f"Observation period (UTC): {self.period.get('observation_first')} to "
                  f"{self.period.get('observation_last')} ({display('weeks', m['weeks'])} weeks).", "",
+                 f"Evidence: criteria use the lower confidence bound ({m['confidence_level']:.0%} interval); "
+                 f"entry basis {m['entry_basis']} ({m['entry_basis_note']}); "
+                 + (f"round-trip costs {m['round_trip_bps']:g} bps." if m["costs_modeled"]
+                    else "costs not modeled."),
+                 "" if m["evidence_sufficient"] else "Insufficient evidence: the sample or its lower "
+                 "confidence bound does not support the thresholds.", "",
                  "| criterion | value | threshold | ok |", "|---|---|---|---|"]
         for c in self.criteria:
             lines.append(f"| {c['name']} | {c['value']} | {c['threshold']} | {'yes' if c['ok'] else 'NO'} |")
@@ -1203,13 +1476,108 @@ def _complete_token_total(payload: dict) -> int | None:
     return total
 
 
+def _evidence_criteria(metrics: dict, criteria: GoLiveCriteria, only: tuple[str, ...] | None = None):
+    """The criteria judged on interval lower bounds and the evaluable sample size (spec 039).
+
+    An unavailable bound is None, which never passes, so a thin or degenerate
+    sample cannot unlock live trading.
+    """
+    minimum = criteria.min_evaluated_20d if criteria.min_evaluated_20d is not None else criteria.min_decisions
+    rows = [
+        ("min_evaluated_20d", metrics["evaluated_20d"], minimum),
+        ("min_hit_rate_20d_pct", metrics["hit_rate_20d_ci_low_pct"], criteria.min_hit_rate_20d_pct),
+        ("min_avg_excess_return_pct", metrics["avg_excess_return_20d_ci_low_pct"],
+         criteria.min_avg_excess_return_pct),
+    ]
+    return [{"name": name, "value": value, "threshold": threshold,
+             "ok": bool(value is not None and value >= threshold)}
+            for name, value, threshold in rows if only is None or name in only]
+
+
 def build_report(events: list[dict], intents: list[OrderIntent], limits: HardLimits,
                  close_of: Callable[[str], pd.Series | None], criteria: GoLiveCriteria,
                  today: date | None = None, require_protection: bool = False,
-                 protection_policy: ProtectionPolicy | None = None) -> Report:
-    records = collect_decisions(events, intents)
-    metrics = _metrics(records, close_of)
-    exit_metrics = _post_fill_exit_metrics(events, intents, time.time())
+                 protection_policy: ProtectionPolicy | None = None,
+                 open_of: Callable[[str], pd.Series | None] | None = None,
+                 costs: EvaluationCosts | None = None, benchmark_ticker: str | None = None,
+                 benchmark_map: dict[str, str] | None = None,
+                 available_as_of: float | None = None) -> Report:
+    has_explicit_availability_cutoff = available_as_of is not None
+    if available_as_of is None:
+        available_as_of = time.time()
+    if (isinstance(available_as_of, bool) or not isinstance(available_as_of, (int, float))
+            or not math.isfinite(available_as_of) or available_as_of < 0):
+        raise ValueError("available_as_of must be a finite UTC timestamp")
+    decision_cutoff = today or date.today()
+    cutoff_events = []
+    for event in events:
+        observed_at = _audit_timestamp(event.get("at"))
+        if observed_at is not None and observed_at > available_as_of:
+            continue
+        event_date = (event.get("payload") or {}).get("trade_date")
+        if isinstance(event_date, str) and event_date > decision_cutoff.isoformat():
+            continue
+        cutoff_events.append(event)
+    reported_availability = available_as_of if has_explicit_availability_cutoff else max(
+        (stamp for event in cutoff_events if (stamp := _audit_timestamp(event.get("at"))) is not None),
+        default=None,
+    )
+    intraday_records = collect_decisions(cutoff_events, intents, available_as_of=available_as_of)
+    projection = project_daily_decisions(
+        intraday_records, decision_cutoff=decision_cutoff, available_as_of=available_as_of,
+    )
+    records = projection["records"]
+    projection_conflicts = [
+        row for row in projection["excluded"]
+        if row["reason"] in {
+            "incompatible_account", "incompatible_mode", "listing_collision",
+            "incompatible_benchmark",
+        }
+    ]
+
+    price_cutoff = pd.Timestamp(decision_cutoff)
+    clipped_prices: dict[tuple[str, str], pd.Series | None] = {}
+
+    def price_series(kind: str, getter, symbol: str):
+        key = (kind, symbol)
+        if key not in clipped_prices:
+            raw = getter(symbol) if getter is not None else None
+            if raw is None or len(raw) == 0:
+                clipped_prices[key] = raw
+            else:
+                values = pd.to_numeric(raw, errors="coerce")
+                index = pd.DatetimeIndex(pd.to_datetime(values.index, errors="coerce"))
+                if index.tz is not None:
+                    index = index.tz_localize(None)
+                mask = index <= price_cutoff
+                clipped = values.loc[mask]
+                clipped.index = index[mask]
+                clipped_prices[key] = clipped
+        return clipped_prices[key]
+
+    def close_at_cutoff(symbol: str):
+        return price_series("close", close_of, symbol)
+
+    def open_at_cutoff(symbol: str):
+        return price_series("open", open_of, symbol)
+
+    round_trip_bps = costs.round_trip_bps if costs is not None else 0.0
+    mapping = benchmark_map if benchmark_map is not None else {"": BENCHMARK}
+    evidence = {
+        "open_of": open_at_cutoff, "entry_basis": criteria.entry_basis,
+        "benchmark_of": lambda ticker: resolve_benchmark(ticker, benchmark_ticker, mapping),
+        "cost": round_trip_bps / 10000, "confidence": criteria.confidence_level,
+    }
+    metrics = _metrics(records, close_at_cutoff, **evidence)
+    metrics.update({
+        "entry_basis": criteria.entry_basis,
+        "entry_basis_note": ("optimistic: enters at the decision-date close, which no order can get"
+                             if criteria.entry_basis == "decision_close"
+                             else "enters at the open of the first session after the decision"),
+        "confidence_level": criteria.confidence_level,
+        "costs_modeled": costs is not None, "round_trip_bps": round_trip_bps,
+    })
+    exit_metrics = _post_fill_exit_metrics(cutoff_events, intents, available_as_of)
     dates = sorted(datetime.strptime(r.date, "%Y-%m-%d").date() for r in records)
     voted = [r for r in records if r.voted]
     timing_payloads = [e.get("payload") or {} for e in events if e.get("type") == "llm_timings"]
@@ -1219,6 +1587,18 @@ def build_report(events: list[dict], intents: list[OrderIntent], limits: HardLim
     global_usage = _input_timing_metrics(timing_payloads)
     metrics.update({
         "decisions": len(records), "orders_sent": sum(r.sent for r in records),
+        "intraday_decisions": len(intraday_records),
+        "daily_projection_entries": len(records),
+        "daily_projection_excluded": projection["excluded"],
+        "daily_projection_conflicts": projection_conflicts,
+        "daily_projection_unambiguous": not projection_conflicts,
+        "daily_projection_version": 1,
+        "available_as_of": (
+            datetime.fromtimestamp(reported_availability, timezone.utc)
+            .isoformat().replace("+00:00", "Z")
+            if reported_availability is not None else None
+        ),
+        "evidence_sufficient": all(row["ok"] for row in _evidence_criteria(metrics, criteria)),
         **_risk_metrics(events, intents, records, limits, exit_metrics["post_fill_exit_preparations"]),
         **_protection_metrics(events, intents),
         **exit_metrics,
@@ -1245,14 +1625,14 @@ def build_report(events: list[dict], intents: list[OrderIntent], limits: HardLim
         check("risk_evidence_complete", metrics["risk_evidence_complete"], True, lambda v, t: v == t),
         check("equity_evidence_complete", metrics["equity_evidence_complete"], True, lambda v, t: v == t),
         check("duration_evidence_complete", metrics["duration_evidence_complete"], True, lambda v, t: v == t),
+        check("daily_projection_unambiguous", metrics["daily_projection_unambiguous"], True,
+              lambda v, t: v == t),
         check("min_weeks", metrics["weeks"], criteria.min_weeks, lambda v, t: v >= t),
         check("min_decisions", metrics["decisions"], criteria.min_decisions, lambda v, t: v >= t),
-        check("min_hit_rate_20d_pct", metrics["hit_rate_20d_pct"], criteria.min_hit_rate_20d_pct,
-              lambda v, t: v >= t),
+        *_evidence_criteria(metrics, criteria, only=("min_evaluated_20d", "min_hit_rate_20d_pct")),
         check("max_drawdown_pct", metrics["max_drawdown_pct"], criteria.max_drawdown_pct,
               lambda v, t: v <= t),
-        check("min_avg_excess_return_pct", metrics["avg_excess_return_20d_pct"],
-              criteria.min_avg_excess_return_pct, lambda v, t: v >= t),
+        *_evidence_criteria(metrics, criteria, only=("min_avg_excess_return_pct",)),
         check("max_inconsistency_pct", metrics["inconsistency_pct"], criteria.max_inconsistency_pct,
               lambda v, t: v <= t),
         check("limit_breaches", metrics["limit_breaches"], 0, lambda v, t: v == t),
@@ -1281,10 +1661,437 @@ def build_report(events: list[dict], intents: list[OrderIntent], limits: HardLim
     groups = defaultdict(list)
     for r in records:
         groups[r.config_tag or "unknown"].append(r)
-    timing_by_tag = _tagged_timings(events)
+    timing_by_tag = _tagged_timings(cutoff_events)
     for tag in sorted(set(groups) | set(timing_by_tag)):
         group = groups.get(tag, [])
-        by_tag[tag] = {"decisions": len(group), **_metrics(group, close_of),
+        by_tag[tag] = {"decisions": len(group), **_metrics(group, close_at_cutoff, **evidence),
                        **_input_timing_metrics(timing_by_tag.get(tag, []))}
     digest = hashlib.sha256(json.dumps([metrics, results, by_tag], sort_keys=True, default=str).encode())
     return Report(metrics, results, by_tag, all(c["ok"] for c in results), digest.hexdigest()[:12], period)
+
+
+def build_shadow_execution_ledger(store, account_key: str, *, since: float = 0) -> dict:
+    """Return verified intraday shadow fills, orders, fees, and open remainder.
+
+    This ledger is separate from the daily next-open go-live projection. It is
+    labelled shadow and cannot be treated as evidence of live execution.
+    """
+    if not isinstance(account_key, str) or not account_key.startswith("shadow:"):
+        raise ValueError("shadow ledger requires an isolated shadow account key")
+    if (isinstance(since, bool) or not isinstance(since, (int, float))
+            or not math.isfinite(since) or since < 0):
+        raise ValueError("shadow ledger cutoff is invalid")
+    with store.read() as conn:
+        account = conn.execute(
+            "SELECT currency FROM shadow_accounts WHERE account_key=?", (account_key,),
+        ).fetchone()
+        order_rows = conn.execute(
+            "SELECT * FROM shadow_orders WHERE account_key=? ORDER BY rowid", (account_key,),
+        ).fetchall()
+        position_rows = conn.execute(
+            "SELECT * FROM shadow_positions WHERE account_key=? ORDER BY isin,exchange_id",
+            (account_key,),
+        ).fetchall()
+        fill_rows = conn.execute(
+            "SELECT * FROM shadow_fills WHERE account_key=? ORDER BY available_at,fill_id",
+            (account_key,),
+        ).fetchall()
+    if account is None:
+        raise ValueError("shadow ledger account does not exist")
+    all_fills = [json.loads(row["body"]) for row in fill_rows]
+    by_order: dict[str, list[dict]] = defaultdict(list)
+    for row, fill in zip(fill_rows, all_fills, strict=True):
+        if (fill.get("environment") != "shadow" or fill.get("account_key") != account_key
+                or fill.get("fill_id") != row["fill_id"]
+                or fill.get("order_id") != row["order_id"]
+                or fill.get("client_order_id") != row["client_order_id"]
+                or fill.get("listing", {}).get("isin") != row["isin"]
+                or fill.get("listing", {}).get("exchange_id") != row["exchange_id"]
+                or not _finite(fill.get("quantity")) or fill["quantity"] <= 0
+                or not _finite(fill.get("price")) or fill["price"] <= 0
+                or not _finite(fill.get("fee")) or fill["fee"] < 0
+                or not _finite(fill.get("quote_at")) or fill["quote_at"] <= 0
+                or not _finite(fill.get("available_at")) or fill["available_at"] < fill["quote_at"]):
+            raise ValueError("shadow fill ledger proof is invalid")
+        by_order[fill["client_order_id"]].append(fill)
+    fills = [fill for fill in all_fills if fill["available_at"] >= float(since)]
+    orders = []
+    order_by_client: dict[str, dict] = {}
+    for row in order_rows:
+        body = json.loads(row["body"])
+        order = BrokerOrder.model_validate(body.get("order"))
+        request = body.get("request")
+        if (not isinstance(request, dict) or order.client_order_id != row["client_order_id"]
+                or order.id != row["order_id"] or order.status != row["state"]
+                or request.get("client_order_id") != order.client_order_id
+                or request.get("isin") != order.instrument_isin
+                or request.get("exchange_id") != order.exchange_id
+                or request.get("currency") != account["currency"]):
+            raise ValueError("shadow order ledger proof is invalid")
+        related = by_order.get(order.client_order_id, [])
+        visible_related = [fill for fill in related if fill["available_at"] >= float(since)]
+        verified_filled = sum(float(fill["quantity"]) for fill in related)
+        if abs(verified_filled - float(order.filled_qty)) > 1e-8:
+            raise ValueError("shadow order fill total does not match the verified ledger")
+        quantity = float(order.qty or 0)
+        remaining = max(0.0, quantity - verified_filled)
+        is_active = order.status in {"new", "accepted", "open", "partially_filled"}
+        if (float(body.get("created_at", 0)) < float(since)
+                and not visible_related and not is_active):
+            continue
+        ledger_order = {
+            "environment": "shadow",
+            "account_key": account_key,
+            "ticker": order.symbol,
+            "listing": {
+                "isin": order.instrument_isin,
+                "exchange_id": order.exchange_id,
+                "currency": request["currency"],
+            },
+            "decision_id": request.get("decision_id"),
+            "intent_id": request.get("intent_id"),
+            "client_order_id": order.client_order_id,
+            "order_id": order.id,
+            "side": order.side.value if order.side else None,
+            "quantity": quantity,
+            "verified_filled_quantity": verified_filled,
+            "remaining_quantity": remaining,
+            "open_remainder": remaining if is_active else 0.0,
+            "unresolved_quantity": remaining if order.status == "unknown" else 0.0,
+            "cancelled_quantity": remaining if order.status == "canceled" else 0.0,
+            "status": order.status,
+            "canceled_at": order.canceled_at,
+            "fees": float(body.get("fees", 0)),
+            "assumptions_version": body.get("assumptions_version"),
+            "created_at": body.get("created_at"),
+            "fills": visible_related,
+        }
+        orders.append(ledger_order)
+        order_by_client[order.client_order_id] = ledger_order
+    portfolio = _shadow_fill_performance(
+        all_fills, order_by_client, position_rows, account["currency"],
+        complete_history=float(since) == 0,
+    )
+    return {
+        "environment": "shadow",
+        "evidence_class": "simulated_execution",
+        "account_key": account_key,
+        "currency": account["currency"],
+        "since": float(since),
+        "as_of": time.time(),
+        "orders": orders,
+        "fills": fills,
+        "portfolio": portfolio,
+    }
+
+
+def _shadow_fill_performance(fills: list[dict], orders: dict[str, dict],
+                             position_rows: list, currency: str, *,
+                             complete_history: bool) -> dict:
+    """Rebuild shadow realized and open P&L from verified fills, with fees included."""
+    if not complete_history:
+        return {
+            "status": "partial_history",
+            "currency": currency,
+            "realized_pnl": None,
+            "unrealized_pnl": None,
+            "fees": None,
+            "open_exposure": None,
+            "realized_pnl_by_decision": {},
+            "missing_data_reasons": ["opening_fill_history_not_requested"],
+        }
+    lots: dict[tuple[str, str, str], deque] = defaultdict(deque)
+    realized = Decimal("0")
+    fees = Decimal("0")
+    realized_by_decision: dict[str, Decimal] = defaultdict(Decimal)
+    decision_gaps: dict[str, set[str]] = defaultdict(set)
+    missing: set[str] = set()
+    for fill in sorted(fills, key=lambda row: (row["available_at"], row["fill_id"])):
+        order = orders.get(fill["client_order_id"])
+        if order is None:
+            raise ValueError("shadow fill has no verified order")
+        key = (fill["listing"]["isin"], fill["listing"]["exchange_id"], fill["listing"]["currency"])
+        quantity, price, fee = (Decimal(str(fill[name])) for name in ("quantity", "price", "fee"))
+        fees += fee
+        decision_id = fill.get("decision_id")
+        if order["side"] == "buy":
+            lots[key].append({
+                "quantity": quantity,
+                "unit_cost": price + fee / quantity,
+                "decision_id": decision_id,
+            })
+            continue
+        if order["side"] != "sell":
+            raise ValueError("shadow fill order side is invalid")
+        remaining = quantity
+        cost_basis = Decimal("0")
+        while remaining > Decimal("0") and lots[key]:
+            lot = lots[key][0]
+            consumed = min(remaining, lot["quantity"])
+            cost_basis += consumed * lot["unit_cost"]
+            lot["quantity"] -= consumed
+            remaining -= consumed
+            if lot["quantity"] <= Decimal("0"):
+                lots[key].popleft()
+        if remaining > Decimal("0"):
+            missing.add("opening_cost_basis_unavailable")
+            if decision_id:
+                decision_gaps[decision_id].add("opening_cost_basis_unavailable")
+            continue
+        profit = quantity * price - fee - cost_basis
+        realized += profit
+        if decision_id:
+            realized_by_decision[decision_id] += profit
+
+    position_by_key = {}
+    for row in position_rows:
+        body = json.loads(row["body"])
+        key = (row["isin"], row["exchange_id"], str(body.get("currency", "")).upper())
+        if (body.get("isin") != row["isin"] or body.get("exchange_id") != row["exchange_id"]
+                or body.get("currency") != currency or not _finite(body.get("quantity"))
+                or body["quantity"] <= 0 or not _finite(body.get("last"))
+                or body["last"] <= 0 or not _finite(body.get("quote_at"))):
+            raise ValueError("shadow position mark proof is invalid")
+        position_by_key[key] = body
+
+    open_exposure = []
+    open_exposure_by_decision: dict[str, list[dict]] = defaultdict(list)
+    unrealized = Decimal("0")
+    for key, listing_lots in sorted(lots.items()):
+        quantity = sum((lot["quantity"] for lot in listing_lots), Decimal("0"))
+        if quantity <= Decimal("0"):
+            continue
+        position = position_by_key.get(key)
+        if position is None or abs(Decimal(str(position["quantity"])) - quantity) > Decimal("0.00000001"):
+            missing.add("position_lots_mismatch")
+            mark_price = None
+            quote_at = None
+            market_value = None
+            unrealized_pnl = None
+        else:
+            mark_price = Decimal(str(position["last"]))
+            quote_at = float(position["quote_at"])
+            market_value = quantity * mark_price
+            unrealized_pnl = market_value - sum(
+                (lot["quantity"] * lot["unit_cost"] for lot in listing_lots), Decimal("0")
+            )
+            unrealized += unrealized_pnl
+        open_exposure.append({
+            "listing": {"isin": key[0], "exchange_id": key[1], "currency": key[2]},
+            "quantity": float(quantity),
+            "cost_basis": float(sum(
+                (lot["quantity"] * lot["unit_cost"] for lot in listing_lots), Decimal("0")
+            )),
+            "mark_price": float(mark_price) if mark_price is not None else None,
+            "mark_at": quote_at,
+            "market_value": float(market_value) if market_value is not None else None,
+            "unrealized_pnl": float(unrealized_pnl) if unrealized_pnl is not None else None,
+        })
+        lot_groups: dict[str | None, list[dict]] = defaultdict(list)
+        for lot in listing_lots:
+            lot_groups[lot["decision_id"]].append(lot)
+        for decision_id, owned in lot_groups.items():
+            if decision_id is None:
+                missing.add("buy_fill_decision_id_missing")
+                continue
+            owned_quantity = sum((lot["quantity"] for lot in owned), Decimal("0"))
+            owned_cost = sum((lot["quantity"] * lot["unit_cost"] for lot in owned), Decimal("0"))
+            owned_value = (owned_quantity * mark_price) if mark_price is not None else None
+            owned_pnl = owned_value - owned_cost if owned_value is not None else None
+            open_exposure_by_decision[decision_id].append({
+                "listing": {"isin": key[0], "exchange_id": key[1], "currency": key[2]},
+                "quantity": float(owned_quantity),
+                "cost_basis": float(owned_cost),
+                "mark_price": float(mark_price) if mark_price is not None else None,
+                "mark_at": quote_at,
+                "market_value": float(owned_value) if owned_value is not None else None,
+                "unrealized_pnl": float(owned_pnl) if owned_pnl is not None else None,
+            })
+
+    return {
+        "status": "complete" if not missing else "partial",
+        "currency": currency,
+        "realized_pnl": float(realized) if "opening_cost_basis_unavailable" not in missing else None,
+        "realized_pnl_by_decision": {
+            key: float(value) for key, value in sorted(realized_by_decision.items())
+        },
+        "unrealized_pnl": float(unrealized) if "position_lots_mismatch" not in missing else None,
+        "fees": float(fees),
+        "open_exposure": open_exposure,
+        "open_exposure_by_decision": dict(sorted(open_exposure_by_decision.items())),
+        "missing_data_reasons": sorted(missing | {
+            reason for reasons in decision_gaps.values() for reason in reasons
+        }),
+        "realized_pnl_missing_by_decision": {
+            key: sorted(reasons) for key, reasons in sorted(decision_gaps.items())
+        },
+        "pnl_attribution": "closing_decision",
+    }
+
+
+def build_shadow_decision_results(ledger: dict, decisions: list[dict], *,
+                                  available_as_of: datetime | str) -> list[dict]:
+    """Join scoped decisions to verified shadow fills and return bounded results."""
+    if ledger.get("environment") != "shadow" or ledger.get("evidence_class") != "simulated_execution":
+        raise ValueError("decision results require a verified shadow ledger")
+    if not isinstance(ledger.get("account_key"), str) or not ledger["account_key"].startswith("shadow:"):
+        raise ValueError("decision results require an isolated shadow account")
+    if isinstance(available_as_of, datetime):
+        instant = available_as_of
+    elif isinstance(available_as_of, str):
+        try:
+            instant = datetime.fromisoformat(available_as_of.replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError("decision result cutoff is invalid") from None
+    else:
+        raise ValueError("decision result cutoff is invalid")
+    if instant.tzinfo is None or instant.utcoffset() is None:
+        raise ValueError("decision result cutoff must include a timezone")
+    instant = instant.astimezone(timezone.utc)
+    available_text = instant.isoformat().replace("+00:00", "Z")
+    portfolio = ledger.get("portfolio") or {}
+    outputs = []
+    for decision in decisions:
+        decision_id = decision.get("decision_id")
+        if not isinstance(decision_id, str) or not decision_id:
+            continue
+        listings = {
+            (item.get("isin"), item.get("exchange_id"))
+            for item in decision.get("instruments", []) if isinstance(item, dict)
+        }
+        orders = [row for row in ledger.get("orders", []) if row.get("decision_id") == decision_id]
+        fills = [row for row in ledger.get("fills", []) if row.get("decision_id") == decision_id]
+        mismatch = any(
+            (row.get("listing", {}).get("isin"), row.get("listing", {}).get("exchange_id"))
+            not in listings for row in orders
+        )
+        mismatch |= any(
+            (row.get("listing", {}).get("isin"), row.get("listing", {}).get("exchange_id"))
+            not in listings for row in fills
+        )
+        gaps = []
+        if mismatch:
+            gaps.append("decision_listing_does_not_match_execution")
+            orders, fills = [], []
+        filled_quantity = sum(float(row.get("verified_filled_quantity") or 0) for row in orders)
+        open_quantity = sum(float(row.get("open_remainder") or 0) for row in orders)
+        unresolved_quantity = sum(float(row.get("unresolved_quantity") or 0) for row in orders)
+        cancelled_quantity = sum(float(row.get("cancelled_quantity") or 0) for row in orders)
+        if unresolved_quantity > 0:
+            status = "unresolved"
+        elif filled_quantity > 0 and (open_quantity > 0 or cancelled_quantity > 0):
+            status = "partially_filled"
+        elif filled_quantity > 0:
+            status = "filled"
+        elif open_quantity > 0:
+            status = "open"
+        elif orders:
+            status = "unfilled"
+        else:
+            status = "no_verified_order"
+            gaps.append("no_verified_execution_for_decision")
+        currencies = {row.get("listing", {}).get("currency") for row in orders if row.get("listing", {}).get("currency")}
+        currencies |= {row.get("listing", {}).get("currency") for row in fills if row.get("listing", {}).get("currency")}
+        currency = next(iter(currencies)) if len(currencies) == 1 else None
+        if len(currencies) > 1:
+            gaps.append("instrument_currency_collision")
+        if currency is None:
+            gaps.append("instrument_currency_unavailable")
+        realized_gaps = (portfolio.get("realized_pnl_missing_by_decision") or {}).get(decision_id, [])
+        gaps.extend(realized_gaps)
+        realized = (portfolio.get("realized_pnl_by_decision") or {}).get(decision_id, 0.0)
+        if realized_gaps:
+            realized = None
+        open_exposure = (portfolio.get("open_exposure_by_decision") or {}).get(decision_id, [])
+        fees = sum(float(row.get("fee") or 0) for row in fills)
+        all_fill_ids = sorted({row["fill_id"] for row in fills if isinstance(row.get("fill_id"), str)})
+        fill_ids = all_fill_ids[:50]
+        if len(all_fill_ids) > len(fill_ids):
+            gaps.append("fill_id_list_truncated")
+        order_ids = sorted({row["order_id"] for row in orders if isinstance(row.get("order_id"), str)})
+        if not decision.get("instruments"):
+            gaps.append("decision_listing_missing")
+        tickers = {row.get("ticker") for row in orders if isinstance(row.get("ticker"), str) and row["ticker"]}
+        ticker = next(iter(tickers)) if len(tickers) == 1 else None
+        if ticker is not None:
+            from tradingagents.default_config import DEFAULT_CONFIG
+
+            benchmark = resolve_benchmark(
+                ticker, DEFAULT_CONFIG.get("benchmark_ticker"), DEFAULT_CONFIG.get("benchmark_map", {}),
+            )
+        else:
+            benchmark = BENCHMARK
+            gaps.append("benchmark_ticker_unavailable")
+        result = {
+            "schema_version": 1,
+            "decision_id": decision_id,
+            "decision_as_of": decision.get("as_of"),
+            "available_as_of": available_text,
+            "environment": "shadow",
+            "ticker": ticker,
+            "benchmark": benchmark,
+            "execution_status": status,
+            "orders": [{
+                "order_id": row["order_id"],
+                "status": row["status"],
+                "requested_quantity": row["quantity"],
+                "verified_filled_quantity": row["verified_filled_quantity"],
+                "open_quantity": row["open_remainder"],
+                "unresolved_quantity": row["unresolved_quantity"],
+                "listing": row["listing"],
+            } for row in orders],
+            "fill_ids": fill_ids,
+            "order_ids": order_ids,
+            "filled_quantity": filled_quantity,
+            "open_order_quantity": open_quantity,
+            "unresolved_quantity": unresolved_quantity,
+            "cancelled_quantity": cancelled_quantity,
+            "fill_count": len(all_fill_ids),
+            "fees": fees,
+            "currency": currency,
+            "realized_pnl": realized,
+            "open_exposure": open_exposure,
+            "hypothetical_horizon_returns": {
+                "5d": {"return_pct": None, "benchmark": benchmark,
+                       "missing_reason": "daily_projection_separate"},
+                "20d": {"return_pct": None, "benchmark": benchmark,
+                        "missing_reason": "daily_projection_separate"},
+            },
+            "missing_data_reasons": sorted(set(gaps)),
+        }
+        fingerprint = hashlib.sha256(json.dumps(
+            {key: value for key, value in result.items() if key != "available_as_of"},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")).hexdigest()
+        result["source_fingerprint"] = fingerprint
+        outputs.append(result)
+    return outputs
+
+
+def store_shadow_decision_results(store, account_key: str, *, limit: int = 100) -> dict:
+    """Explicitly persist an idempotent shadow settlement snapshot for journal context."""
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("decision result limit must be between 1 and 500")
+    ledger = build_shadow_execution_ledger(store, account_key, since=0)
+    available_as_of = datetime.fromtimestamp(ledger["as_of"], timezone.utc)
+    records = store.list_decision_records(
+        "account", account_key, "paper", as_of=available_as_of.isoformat(),
+    )[:limit]
+    results = build_shadow_decision_results(
+        ledger, records, available_as_of=available_as_of,
+    )
+    stored = sum(
+        store.save_decision_evaluation_result(
+            "account", account_key, "paper", result["decision_id"], result,
+        )
+        for result in results
+    )
+    return {
+        "schema_version": 1,
+        "environment": "shadow",
+        "account_key": account_key,
+        "available_as_of": available_as_of.isoformat().replace("+00:00", "Z"),
+        "stored_results": stored,
+        "results": results,
+        "portfolio": ledger["portfolio"],
+    }

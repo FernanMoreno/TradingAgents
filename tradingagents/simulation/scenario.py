@@ -51,6 +51,7 @@ class ResearchRecord:
 
     kind: str
     provider: str
+    source_name: str | None
     instrument_isin: str | None
     exchange_id: str | None
     query: str | None
@@ -249,7 +250,7 @@ def _read_research(raw: Any) -> tuple[ResearchRecord, ...]:
         raise SimulationError("research.items must be a list with at most 5000 records")
 
     allowed = {
-        "kind", "provider", "instrument_isin", "exchange_id", "query",
+        "kind", "provider", "source_name", "instrument_isin", "exchange_id", "query",
         "published_at", "observed_at", "retrieved_at", "title", "summary",
         "url", "vintage", "payload",
     }
@@ -277,7 +278,7 @@ def _read_research(raw: Any) -> tuple[ResearchRecord, ...]:
         if vintage not in vintages:
             raise SimulationError(f"{where}.vintage is unsupported")
         normalized: dict[str, str | None] = {}
-        for key in ("instrument_isin", "exchange_id", "query", "title", "summary", "url"):
+        for key in ("source_name", "instrument_isin", "exchange_id", "query", "title", "summary", "url"):
             field = item.get(key)
             if field is not None and not isinstance(field, str):
                 raise SimulationError(f"{where}.{key} must be text")
@@ -303,6 +304,7 @@ def _read_research(raw: Any) -> tuple[ResearchRecord, ...]:
         result.append(ResearchRecord(
             kind=kind,
             provider=provider.strip(),
+            source_name=normalized["source_name"].strip() if normalized["source_name"] else None,
             instrument_isin=normalized["instrument_isin"].upper()
             if normalized["instrument_isin"] else None,
             exchange_id=normalized["exchange_id"].upper() if normalized["exchange_id"] else None,
@@ -373,16 +375,32 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
     strategy = _object(config["strategy"], "strategy")
     _keys(
         strategy,
-        allowed={"type", "fast_window", "slow_window", "quantity", "order_type", "limit_offset_bps"},
-        required={"type", "quantity"},
+        allowed={"type", "fast_window", "slow_window", "quantity", "order_type", "limit_offset_bps",
+                 "decision_log", "execution_limits"},
+        required={"type"},
         where="strategy",
     )
     strategy = dict(strategy)
     strategy_type = strategy["type"]
     if not isinstance(strategy_type, str):
         raise SimulationError("strategy.type must be a string")
-    if strategy_type not in {"sma_crossover", "signals_csv"}:
-        raise SimulationError("strategy.type must be sma_crossover or signals_csv")
+    if strategy_type not in {"sma_crossover", "signals_csv", "decision_log"}:
+        raise SimulationError("strategy.type must be sma_crossover, signals_csv or decision_log")
+    replay_keys = {"decision_log", "execution_limits"} & strategy.keys()
+    if strategy_type != "decision_log" and replay_keys:
+        raise SimulationError(
+            f"strategy.{sorted(replay_keys)[0]} requires strategy.type=decision_log")
+    if strategy_type == "decision_log":
+        # Orders come from the production intent builder; quantity is never configured.
+        if "quantity" in strategy:
+            raise SimulationError("strategy.quantity is not used by decision_log")
+        strategy["quantity"] = 1
+        if "decision_log" not in strategy or "execution_limits" not in strategy:
+            raise SimulationError("decision_log strategy needs decision_log and execution_limits")
+        _object(strategy["execution_limits"], "strategy.execution_limits")
+        strategy["order_type"] = "limit"
+    elif "quantity" not in strategy:
+        raise SimulationError("strategy.quantity is required")
     strategy["quantity"] = _integer(strategy["quantity"], "strategy.quantity", minimum=1)
     strategy["order_type"] = strategy.get("order_type", "market")
     if not isinstance(strategy["order_type"], str) or strategy["order_type"] not in {"market", "limit"}:
@@ -390,6 +408,8 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
     strategy["limit_offset_bps"] = _integer(strategy.get("limit_offset_bps", 0), "strategy.limit_offset_bps")
     if strategy["limit_offset_bps"] >= 10_000:
         raise SimulationError("strategy.limit_offset_bps must be below 10000")
+    if strategy_type == "decision_log" and strategy["limit_offset_bps"]:
+        raise SimulationError("strategy.limit_offset_bps is not used by decision_log")
     if strategy_type == "sma_crossover":
         strategy["fast_window"] = _integer(strategy.get("fast_window"), "strategy.fast_window", minimum=1)
         strategy["slow_window"] = _integer(strategy.get("slow_window"), "strategy.slow_window", minimum=2)
@@ -475,6 +495,11 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
     research = _read_research(config.get("research"))
 
     root = path.parent.resolve()
+    decisions_sha256 = None
+    if strategy_type == "decision_log":
+        log_path = _local_file(root, strategy["decision_log"], "strategy.decision_log")
+        decisions_sha256 = hashlib.sha256(log_path.read_bytes()).hexdigest()
+        strategy["decision_log"] = str(log_path)
     instruments_raw = _object(config["instruments"], "instruments")
     if not instruments_raw:
         raise SimulationError("scenario must include at least one instrument")
@@ -596,6 +621,8 @@ def load_scenario(scenario_path: str | Path) -> Scenario:
     if unknown_prices:
         raise SimulationError(f"initial price lacks instrument data: {', '.join(sorted(unknown_prices))}")
 
+    if decisions_sha256 is not None:
+        digest_inputs.append({"decision_log_sha256": decisions_sha256})
     canonical = json.dumps(
         {"config": config, "data": digest_inputs}, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode("utf-8")

@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import logging
 from contextlib import ExitStack
-from datetime import datetime, timezone
 
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.broker.port import BrokerPort
 from tradingagents.execution.config import ExecutionConfig
+from tradingagents.execution.earnings import earnings_source
 from tradingagents.execution.entry_lifecycle import configure_timeout
 from tradingagents.execution.gate import GateResult, evaluate
+from tradingagents.execution.liquidity import liquidity_source
 from tradingagents.execution.models import IntentState, OrderSide
 from tradingagents.execution.reconcile import reconcile_uncertain
 from tradingagents.execution.risk import execution_snapshot
 from tradingagents.execution.runner import _maintain_protection, _protection_capabilities, _submit
+from tradingagents.execution.session_clock import session_date
 from tradingagents.execution.store import ExecutionStore
 from tradingagents.execution.telemetry import record_gate_evidence
 
@@ -26,16 +28,27 @@ _RETRY_LATER = {"market_closed"}
 
 def process_pending(store: ExecutionStore, broker: BrokerPort, config: ExecutionConfig,
                     audit: AuditLog, now: float, live_enabled: bool = False,
-                    maintain: bool = True, deadline=None, monotonic=None) -> list[str]:
+                    maintain: bool = True, deadline=None, monotonic=None,
+                    include_shadow: bool = False, shadow_account_key: str | None = None) -> list[str]:
     """One pass over the queue; returns a line per action for logs."""
     configure_timeout(broker, config)
     actions = []
-    for intent in store.list_by_state(IntentState.PENDING_APPROVAL):
+
+    def selected(intent):
+        is_shadow = intent.origin == "shadow_agent"
+        if is_shadow != include_shadow:
+            return False
+        if not is_shadow or shadow_account_key is None:
+            return True
+        mandate = store.get_agent_mandate(intent.mandate_id) if intent.mandate_id else None
+        return mandate is not None and mandate.account_scope == shadow_account_key
+
+    for intent in filter(selected, store.list_by_state(IntentState.PENDING_APPROVAL)):
         if deadline is not None and monotonic is not None and monotonic() >= deadline:
             break
         if intent.expires_at is None or intent.expires_at > now:
             continue
-        if intent.mode == "paper":
+        if intent.mode == "paper" and intent.origin != "shadow_agent":
             ok, _ = store.decide(intent.intent_id, "approve", channel="expiry", actor="system")
             if ok:
                 audit.append("approval", {"decision": "approve", "channel": "expiry", "actor": "system"},
@@ -72,7 +85,7 @@ def process_pending(store: ExecutionStore, broker: BrokerPort, config: Execution
         if maintain:
             protection_result = _maintain_protection(store, broker, config, audit, now=now, locked=True)
         reconcile_uncertain(store, broker, audit)
-        approved = store.list_by_state(IntentState.APPROVED)
+        approved = list(filter(selected, store.list_by_state(IntentState.APPROVED)))
         if not approved:
             return actions
         for candidate in approved:
@@ -81,17 +94,27 @@ def process_pending(store: ExecutionStore, broker: BrokerPort, config: Execution
             intent = store.get_intent(candidate.intent_id)
             if intent is None or intent.state != IntentState.APPROVED:
                 continue
-            intent = intent.model_copy(update={
-                "execution_date": datetime.fromtimestamp(now, timezone.utc).date().isoformat(),
-            })
             if intent.side == OrderSide.BUY:
                 fresh_protection = _maintain_protection(store, broker, config, audit, now=now, locked=True)
                 if protection_result is None or not protection_result.blocked:
                     protection_result = fresh_protection
             snapshot = execution_snapshot(broker, store)
+            intent = intent.model_copy(update={
+                "execution_date": session_date(now, snapshot.session_timezone),
+            })
+            market_open_for = getattr(broker, "market_open_for", None)
+            if callable(market_open_for):
+                try:
+                    snapshot = snapshot.model_copy(
+                        update={"market_open": bool(market_open_for(intent))},
+                    )
+                except Exception:
+                    snapshot = snapshot.model_copy(update={"market_open": False})
             result = evaluate(intent, snapshot, config, store, apply_evidence=False,
                               live_enabled=live_enabled,
-                              protection_capabilities=_protection_capabilities(broker))
+                              protection_capabilities=_protection_capabilities(broker),
+                              liquidity=liquidity_source(config),
+                              earnings=earnings_source(config))
             if intent.side == OrderSide.BUY and protection_result is not None and protection_result.blocked:
                 result = GateResult(False, intent, "protection_blocked")
             if (config.protection is not None and config.protection.enabled

@@ -1,4 +1,4 @@
-"""The caller's book, as the decision agents see it.
+"""Broker-neutral portfolio context for an external decision caller.
 
 Optional input to a run: what is held, at what average price, and how much cash
 is free. Without it the agents cannot tell adding to a full position from
@@ -7,8 +7,8 @@ flat book, and no context at all, since treating "not provided" as "flat" would
 invent a fact about the caller's account.
 
 Broker-neutral by construction: quantities are generic units and the currency is
-whatever label the caller passes, so nothing here implies a venue or an
-execution path.
+whatever label the caller passes. This record does not resolve a broker listing
+or grant an execution path.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ class PortfolioContext(BaseModel):
         return next((p for p in self.positions if p.ticker.upper() == ticker.strip().upper()), None)
 
     def render(self, ticker: str) -> str:
-        """The portfolio block for the decision agents, led by the analyzed instrument."""
+        """Render the caller's portfolio context, led by the selected symbol."""
         symbol = ticker.strip().upper()
         held = self.position_in(symbol)
         if held is None:

@@ -50,6 +50,8 @@ As the account owner, I want the MCP to normalize the payload shapes currently r
 2. **Given** `compactPortfolioByType` categories, **When** an account snapshot is read, **Then** positions are flattened from each category without treating categories as position rows.
 3. **Given** watchlist items with flattened keys such as `core.tickerSymbol`, **When** favorites are read, **Then** the provider returns instrument identities with the expected ticker and name.
 4. **Given** cash rows with missing, mismatched, or ambiguous currency/account identity, **When** an account snapshot is read, **Then** the provider fails closed without inventing a balance.
+5. **Given** a position has `averageBuyIn` but no unambiguous instrument currency, **When** an account snapshot is read, **Then** the position and quantity are returned with `average_price` unavailable; the provider does not guess currency or reject the whole snapshot.
+6. **Given** an instrument has `notionalCurrency` and complete listing metadata, **When** every listing currency agrees, **Then** the provider may use that currency for a currencyless `averageBuyIn`; conflicting or incomplete listing currencies keep `average_price` unavailable.
 
 ### User Story 4 - Run blocking service calls safely from MCP (Priority: P1)
 
@@ -94,10 +96,11 @@ As a live MCP client, I want a restored session to refresh before its first auth
 - **FR-007**: The isolated simulation MCP configuration and service MUST remain unchanged by live-session setup.
 - **FR-008**: The provider MUST support the current `cash` list response and obtain trading-available funds from the `availableCash` topic; it MUST NOT confuse total cash with available cash.
 - **FR-009**: Cash rows MUST be paired by currency and, when present, account number. Missing or ambiguous rows MUST fail closed.
-- **FR-010**: The provider MUST flatten positions from `compactPortfolioByType.categories[].positions[]` and accept the current `netSize` and `averageBuyIn` field names.
+- **FR-010**: The provider MUST flatten positions from `compactPortfolioByType.categories[].positions[]` and accept the current `netSize` and `averageBuyIn` field names. It MUST leave `average_price` unavailable when the amount has no explicit currency and instrument currency cannot be established unambiguously. It MAY use `notionalCurrency` only when listing metadata is absent or every listing has the same currency; it MAY infer currency from listings only when every listing agrees. It MUST NOT select one currency from conflicting or incomplete listings.
 - **FR-011**: Instrument normalization MUST accept both nested `core` objects and flattened dotted fields such as `core.tickerSymbol` and `core.shortName`.
 - **FR-012**: Shared live and simulation MCP tools MUST invoke synchronous service methods outside the MCP event loop so broker adapters that manage their own async resources can run safely.
 - **FR-013**: A newly constructed client MUST refresh a restored session before its first authenticated request; loading cookies MUST NOT be treated as evidence that the remote session is fresh.
+- **FR-014**: The MCP launcher MUST pass the configured private session-file path to the live server while continuing to exclude unrelated client credentials.
 
 ### Key Entities
 
@@ -118,6 +121,8 @@ As a live MCP client, I want a restored session to refresh before its first auth
 - **SC-007**: Current live MCP account and favorites calls succeed through the MCP tool boundary after session and host configuration are loaded.
 - **SC-008**: Simulation MCP tools continue to serialize concurrent state operations through the simulator's existing lock.
 - **SC-009**: A restored session is refreshed before the first account or websocket operation in a newly constructed client.
+- **SC-010**: A position with a currencyless `averageBuyIn` remains in the snapshot with its quantity intact, `average_price` unset, and no fabricated equity when market value is absent.
+- **SC-011**: A restarted live MCP process can load the configured owner-only session file through the launcher without a phone, PIN, verification code, or cookie in client configuration.
 
 ## Assumptions
 

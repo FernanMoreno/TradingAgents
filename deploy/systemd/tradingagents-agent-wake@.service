@@ -1,0 +1,12 @@
+[Unit]
+Description=TradingAgents external operator wake for mandate %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+EnvironmentFile=%h/.config/tradingagents/operator-wake.env
+Environment=TRADINGAGENTS_EXEC_MODE=live
+ExecStart=@REPO@/.venv/bin/tradingagents exec agent-wake %i --client ${CLIENT} --model ${MODEL} --server-tier stage
+TimeoutStartSec=90m

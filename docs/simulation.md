@@ -1,6 +1,6 @@
 # Offline portfolio simulation
 
-The simulator replays a versioned JSON scenario against local OHLCV files. It keeps cash, positions, fills, and portfolio history in a separate run directory. `sim run` does not read Trade Republic credentials, open a browser session, import a broker, or make network requests.
+The simulator replays a versioned JSON scenario against local OHLCV files. It keeps cash, positions, fills, and portfolio history in a separate run directory. `sim run` does not read Trade Republic credentials, open a browser session, import a broker, or make network requests. The live, simulation, and shadow MCP services share exact-listing candle validation and research provenance; none contains the retired internal analysis graph.
 
 ## Try the included example
 
@@ -16,7 +16,7 @@ The example candles are synthetic. Each run writes `events.jsonl`, `fills.csv`, 
 
 ## Trade Republic MCP evaluation
 
-`tradingagents-traderepublic-sim-mcp` exposes the same sixteen `tr_*` names and input schemas as the Trade Republic MCP, including the shared cancellation request tool. It has two views over the same isolated local service:
+`tradingagents-traderepublic-sim-mcp` exposes the same reviewed `tr_*` names and input schemas as the Trade Republic MCP, including order and cancellation requests. It has two views over the same isolated local service:
 
 - Default mode is transparent and labels returned data with `source: "simulation"`.
 - `--blind` uses the ordinary Trade Republic tool descriptions and response provenance so the agent does not receive an explicit simulation label. It still reads only its configured local scenario and has no path to a live broker.
@@ -24,7 +24,7 @@ The example candles are synthetic. Each run writes `events.jsonl`, `fills.csv`, 
 Install the MCP entry point and exercise every tool against the synthetic example:
 
 ```bash
-pip install -e '.[supervisor]'
+pip install -e '.[traderepublic]'
 tradingagents-traderepublic-sim-mcp --scenario examples/simulation/tr_mcp_demo.json
 ```
 
@@ -132,7 +132,13 @@ Each review after the first receives the prior model decisions in chronological 
 
 Both `tr_candles` and `tr_analyze` accept `1d`, `5d`, `1m`, `3m`, `1y`, `5y`, or `max`. The live adapter implements `5y` by requesting Trade Republic's `max` range and clipping locally; the blind adapter clips its scenario data at the evaluator's review time. Responses identify `requested_range`, `first_timestamp`, and candle count so the agent can distinguish a five-year request from five years of actual coverage. `close_200_sma` is not meaningful with fewer than 200 sessions.
 
+Both research tools return schema version 2. News items carry stable source IDs, listing-scoped duplicate groups, source tiers, duplicate source IDs, and independent publisher counts. Counts describe distinct publishers only; they do not prove an event, infer direction, or create consensus. Missing publication time or an extractable title stays unknown. Candle output reports the exact listing, currency when known, latest data timestamp, measured interval, largest gap, and explicit coverage limits. Exchange-calendar coverage stays unknown. A future row returned by a service fails cutoff validation; simulation exposes only data available at the evaluator-controlled time.
+
 The scenario's optional `research.items` can provide dated local evidence. Supported kinds are `news`, `filing`, `fundamental`, `macro`, and `coverage_gap`. For historical steps, only `vintage: "point_in_time"` records whose publication/observation **and** retrieval timestamps are at or before the review date are shown. `current_snapshot`, `unknown` vintage, undated, or later-retrieved records are withheld. News text is returned as untrusted evidence. Current company profiles are explicitly withheld. Empty results mean coverage is unknown, not that no news existed.
+
+The operator screens positions and favorites with `tr_research_bundle` using `range_="1y"`, `include_history=false`, and `include_portfolio_context=false` after it has read the account and favorites once. This keeps indicators, quote, dated evidence, and candle coverage while omitting repeated account/watchlist data and raw candles. It can deepen up to five decision-relevant candidates with `range_="5y"`; it should request `include_history=true` or `tr_candles` only when a calculation needs raw OHLCV rows. Both include flags default to `true` for existing MCP clients, so a call that omits them retains the full response. The returned `history_included` and `portfolio_context_included` fields make omissions explicit.
+
+The evaluator streams Codex and Claude JSONL output as events arrive, discarding stderr and large tool-result bodies after calculating their hash and serialized size. The CLI writes review starts, periodic tool progress, elapsed time, and review completion to stderr. Whole-turn duration includes model and MCP activity plus stream parsing; per-tool duration is elapsed time between provider call-start and result events, not isolated server CPU time. Progress callbacks do not change the chronological review schedule or the simulated portfolio ledger.
 
 Each accepted order is staged with no same-candle fill. The evaluator applies the scenario's next-candle market/limit fill rules, participation cap, commission, spread and slippage, and carries cash, positions, average costs, pending orders, and order history forward. At the end it writes `report.json`, `decision_trace.json`, `events.jsonl`, `fills.csv`, and `portfolio.csv`. The report includes net return, fees, turnover, exposure, drawdown, annualized risk metrics when enough observations exist, model cost completeness and token usage, cash baseline, and an equal-weight buy-and-hold baseline with the same configured transaction costs.
 
@@ -209,3 +215,36 @@ The agent made a nominal gain over cash but underperformed the passive benchmark
 This result does not show a reliable edge. The current-favorites universe introduces look-ahead selection, the input starts with current cash rather than historical positions, point-in-time news and filings are absent, review spacing is sparse, and the benchmark is fully invested while the agent may hold cash. These limitations make the strong passive return an important comparison, but not a tradable forecast.
 
 Report: `~/.tradingagents/simulation-runs/gpt-6-luna-high-current-cash-favorites-no-web-20261209/report.json`.
+
+## Decision-log replay (`sim replay`)
+
+`tradingagents sim replay scenario.json` replays a log of recorded agent decisions through the unchanged
+production sizing (`build_intent`) and risk gate (`gate.evaluate`), with the simulated fill model
+(spread, slippage, commission, partial fills, gaps). It is offline: no network, no broker, credentials
+are ignored, and the gate runs against a throwaway store in a temporary directory.
+
+Scenario strategy:
+
+```json
+"strategy": {
+  "type": "decision_log",
+  "decision_log": "decisions.jsonl",
+  "execution_limits": { "limits": {...}, "universe": ["AAA"], "sizing_mode": "table",
+                        "rating_weights": {"Buy": 1.0, "Overweight": 0.5, "Underweight": 0.5} }
+}
+```
+
+`execution_limits` has the same shape as `execution.yaml` and is validated by the production
+`ExecutionConfig`. `strategy.quantity` and `limit_offset_bps` are not used.
+
+Decision log (JSONL or CSV): `ticker`, `date` (YYYY-MM-DD), `rating` (Buy, Overweight, Hold,
+Underweight, Sell), optional `stop_loss` and `position_sizing`. Duplicate (ticker, date) rows are refused.
+Decided symbols need one bar per date.
+
+Timing: a decision dated D uses the close of bar D as reference price and account state. The order is a
+limit order at the production limit price and can fill only from the next bar. Gate rejections appear as
+`gate_rejected` events with the production reason code and are never filled; the report lists counts per
+reason, fees, spread/slippage cost, drawdown and an equal-weight buy-and-hold comparison.
+
+Recorded decisions may embed model knowledge of the future for old dates, so results are exploratory.
+A tripped kill switch stays active for the rest of the replay, as it would in production.

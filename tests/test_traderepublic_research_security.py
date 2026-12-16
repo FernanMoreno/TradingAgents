@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 
 from tradingagents.execution.broker.traderepublic.service import TradeRepublicService
+from tradingagents.execution.mandate import AgentMandate
 
 
 class ResearchClient:
@@ -125,14 +127,35 @@ def test_shared_cancel_tool_only_stages_live_request_and_has_no_approval_escape(
 
     broker = Broker()
     store = ExecutionStore(tmp_path / "state.db")
+    now = datetime.now(timezone.utc)
+    mandate = AgentMandate.model_validate({
+        "mandate_id": "mandate-cancel-mcp", "environment": "live",
+        "account_scope": "live-account-hash",
+        "universe": [{"isin": "DE0007164600", "exchange_id": "LSX", "currency": "EUR"}],
+        "tier": "stage", "max_orders_per_session": 2, "max_notional_per_session": 500,
+        "valid_from": now - timedelta(minutes=1), "valid_until": now + timedelta(hours=1),
+        "max_wait_seconds": 20, "max_session_minutes": 60,
+    })
+    store.save_agent_mandate(mandate)
+    timestamp = now.isoformat()
+    store.append_decision_record("account", "live-account-hash", "live", {
+        "decision_id": "decision-cancel-mcp", "as_of": timestamp, "created_at": timestamp,
+        "instruments": [{"isin": "DE0007164600", "exchange_id": "LSX"}],
+        "action": "buy", "thesis_summary": "Cancel after thesis invalidation.",
+        "evidence_refs": [], "order_refs": [], "outcome": "pending",
+        "source_fingerprint": "fixture-context",
+    })
     service = TradeRepublicService(broker=broker, store=store, audit=AuditLog(store))
-    server = create_server(service)
+    server = create_server(service, operator_client="codex")
 
     async def inspect():
         tools = await server.list_tools()
         names = {tool.name for tool in tools}
         response = await server.call_tool(
-            "tr_request_cancel_order", {"order_id": "live-order-1"},
+            "tr_request_cancel_order", {
+                "order_id": "live-order-1", "mandate_id": mandate.mandate_id,
+                "decision_id": "decision-cancel-mcp", "client_request_id": "cancel-mcp-1",
+            },
         )
         return names, response
 

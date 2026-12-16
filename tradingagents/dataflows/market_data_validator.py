@@ -1,11 +1,8 @@
-"""Deterministic market-data verification snapshot.
+"""Deterministic snapshot for an explicitly requested ticker-based OHLCV query.
 
-The market analyst is an LLM that can confabulate exact numbers — citing a
-Bollinger band or a "historically validated bounce" that the underlying data
-doesn't support (#830). This module computes a ground-truth snapshot (latest
-OHLCV row on or before the analysis date, common indicators, recent closes)
-the analyst is told to treat as the source of truth for any exact numeric
-claim. Deterministic, no LLM involved.
+This utility is not the Trade Republic MCP listing path. It may use a generic
+daily market-data symbol and must not replace exact ISIN/exchange candles when
+an operator evaluates a Trade Republic listing.
 """
 
 from __future__ import annotations
@@ -32,8 +29,7 @@ def _verified_rows(symbol: str, curr_date: str) -> pd.DataFrame:
     look-ahead rows, but we re-apply the cutoff defensively — this is a
     verification path, so it must not trust its input to be pre-filtered.
     """
-    # As reported: this snapshot is quoted by the agents as exact prices, so a
-    # gap-filled cell would put the previous session's number under this date.
+    # A gap-filled cell would put the previous session's number under this date.
     data = load_ohlcv(symbol, curr_date, fill_gaps=False)
     if data is None or data.empty:
         raise ValueError(f"No OHLCV data available for {symbol}.")
@@ -115,8 +111,8 @@ def build_verified_market_snapshot(
 
     lines += [
         "",
-        "Use this snapshot as the source of truth for exact OHLCV, price-level, "
-        "and indicator-value claims. If another tool output conflicts with it, "
+        "Use this snapshot only for this explicit ticker-based data query. It is "
+        "not proof of the exact Trade Republic listing's prices. If another tool output conflicts with it, "
         "flag the discrepancy rather than inventing a reconciled number. Do not "
         "claim historical validation, support/resistance bounces, or exact "
         "percentage moves unless directly supported by tool output with concrete "

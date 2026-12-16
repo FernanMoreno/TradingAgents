@@ -2,14 +2,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 
-import tradingagents.default_config as default_config
+from tradingagents.dataflows.defaults import DATAFLOW_DEFAULTS
 
-# Use default config but allow it to be overridden
+# Provider defaults may be overridden by one caller or one scoped data request.
 _config: dict | None = None
 
-# The config of the run in progress. A graph binds its own for the length of a
-# run, so the data tools it calls read that graph's vendors even when several
-# graphs share a process. LangGraph carries the context into tool calls.
+# A caller-scoped config keeps concurrent data requests isolated.
 _run_config: ContextVar[dict | None] = ContextVar("tradingagents_run_config", default=None)
 
 
@@ -17,7 +15,7 @@ def initialize_config():
     """Initialize the configuration with default values."""
     global _config
     if _config is None:
-        _config = deepcopy(default_config.DEFAULT_CONFIG)
+        _config = deepcopy(DATAFLOW_DEFAULTS)
 
 
 def _merge(base: dict, config: dict) -> dict:
@@ -44,7 +42,7 @@ def set_config(config: dict):
 @contextmanager
 def run_config(config: dict):
     """Serve ``config``, over the defaults, to every read made inside the block."""
-    token = _run_config.set(_merge(deepcopy(default_config.DEFAULT_CONFIG), config))
+    token = _run_config.set(_merge(deepcopy(DATAFLOW_DEFAULTS), config))
     try:
         yield
     finally:

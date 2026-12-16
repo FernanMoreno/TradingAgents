@@ -1,7 +1,7 @@
 """Turn the Portfolio Manager's structured decision into an order intent.
 
 Only the structured rating drives direction. Size comes from the operator's
-table; ``llm_clipped`` may shrink it using the Trader's sizing, never grow it.
+table; ``llm_clipped`` may shrink it using external-client sizing, never grow it.
 """
 
 from __future__ import annotations

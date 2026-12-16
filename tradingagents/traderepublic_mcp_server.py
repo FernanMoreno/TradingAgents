@@ -13,6 +13,8 @@ def create_server(
     server_name: str = "tradingagents-traderepublic",
     simulated: bool = False,
     blind: bool = False,
+    operator_tier: str | None = None,
+    operator_client: str | None = None,
 ):
     if blind:
         raise RuntimeError("blind mode requires an isolated local service")
@@ -34,6 +36,8 @@ def create_server(
         server_name=server_name,
         simulated=simulated,
         blind=blind,
+        operator_tier=operator_tier,
+        operator_client=operator_client,
     )
 
 

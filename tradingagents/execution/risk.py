@@ -130,3 +130,72 @@ def risk_context(snapshot: BrokerSnapshot, ticker: str, reference_price: float) 
             "held_qty": held, "buy_qty": buy_qty, "sell_qty": sell_qty,
             "capital_used": capital_used, "reserved_cash": reserved_cash,
             "available_cash": snapshot.cash - reserved_cash}
+
+
+def currency_of(snapshot: BrokerSnapshot, currencies: dict[str, str], ticker: str) -> str | None:
+    """Instrument currency: what the broker reported, else the operator's fallback map."""
+    symbol = ticker.strip().upper()
+    known = {k.strip().upper(): v for k, v in (snapshot.instrument_currencies or {}).items()}
+    value = known.get(symbol) or currencies.get(symbol)
+    return value.strip().upper() if isinstance(value, str) and value.strip() else None
+
+
+def currency_exposure(snapshot: BrokerSnapshot, currencies: dict[str, str]) -> dict[str, float] | None:
+    """Capital per instrument currency: position values plus open-buy notional.
+
+    Values are in the account currency, so a currency's total is the share of the book
+    that moves with it. None when a figure is missing or not finite, or when a held or
+    open-buy ticker has no currency from the broker or the fallback map, so the caller
+    can fail closed (spec 047).
+    """
+    if snapshot.position_values is None or snapshot.open_orders is None:
+        return None
+    totals: dict[str, float] = {}
+    for symbol, qty in snapshot.positions.items():
+        if not qty:
+            continue
+        currency = currency_of(snapshot, currencies, symbol)
+        value = snapshot.position_values.get(symbol)
+        if currency is None or not _finite(value) or value < 0:
+            return None
+        totals[currency] = totals.get(currency, 0.0) + value
+    for order in snapshot.open_orders:
+        if order.status in TERMINAL_ORDER_STATUSES or order.side != OrderSide.BUY or not order.symbol:
+            continue
+        remaining = max((order.qty or 0) - (order.filled_qty or 0), 0)
+        if not remaining:
+            continue
+        currency = currency_of(snapshot, currencies, order.symbol)
+        if currency is None or not _finite(order.limit_price) or order.limit_price <= 0:
+            return None
+        totals[currency] = totals.get(currency, 0.0) + remaining * order.limit_price
+    return totals
+
+
+def group_value(snapshot: BrokerSnapshot, tickers: list[str]) -> float | None:
+    """Capital in a group: position values plus the unfilled notional of its open buys.
+
+    None when any figure needed is missing or not finite, so the caller can fail closed.
+    """
+    members = {t.strip().upper() for t in tickers}
+    if snapshot.position_values is None or snapshot.open_orders is None:
+        return None
+    total = 0.0
+    for symbol, qty in snapshot.positions.items():
+        if symbol.strip().upper() not in members or not qty:
+            continue
+        value = snapshot.position_values.get(symbol)
+        if not _finite(value) or value < 0:
+            return None
+        total += value
+    for order in snapshot.open_orders:
+        if (order.status in TERMINAL_ORDER_STATUSES or order.side != OrderSide.BUY
+                or not order.symbol or order.symbol.strip().upper() not in members):
+            continue
+        remaining = max((order.qty or 0) - (order.filled_qty or 0), 0)
+        if not remaining:
+            continue
+        if not _finite(order.limit_price) or order.limit_price <= 0:
+            return None
+        total += remaining * order.limit_price
+    return total

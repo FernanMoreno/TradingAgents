@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from tradingagents.dataflows import daily_cache, y_finance
+from tradingagents.dataflows import daily_cache, defaults, y_finance
 from tradingagents.dataflows.config import run_config
 
 
@@ -51,15 +51,13 @@ def test_off_switch_bypasses_the_cache(tmp_path, monkeypatch):
 def test_off_switch_env_var(monkeypatch):
     import importlib
 
-    from tradingagents import default_config
-
-    assert default_config.DEFAULT_CONFIG["fundamentals_cache"] is True
+    assert defaults.DATAFLOW_DEFAULTS["fundamentals_cache"] is True
     monkeypatch.setenv("TRADINGAGENTS_FUNDAMENTALS_CACHE", "off")
     try:
-        assert importlib.reload(default_config).DEFAULT_CONFIG["fundamentals_cache"] is False
+        assert importlib.reload(defaults).DATAFLOW_DEFAULTS["fundamentals_cache"] is False
     finally:
         monkeypatch.delenv("TRADINGAGENTS_FUNDAMENTALS_CACHE")
-        importlib.reload(default_config)
+        importlib.reload(defaults)
 
 
 @pytest.mark.unit

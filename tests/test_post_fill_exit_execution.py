@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.prepared_execution import submit_rating
 from tests.test_post_fill_execution import config
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.broker.fake import FakeBroker
@@ -11,7 +12,6 @@ from tradingagents.execution.gate import evaluate
 from tradingagents.execution.intents import build_intent
 from tradingagents.execution.models import IntentState, OrderSide
 from tradingagents.execution.protection import protection_pass
-from tradingagents.execution.runner import run_ticker
 from tradingagents.execution.store import ExecutionStore
 
 pytestmark = pytest.mark.unit
@@ -20,7 +20,13 @@ pytestmark = pytest.mark.unit
 def setup_exit(tmp_path, mode="paper"):
     store = ExecutionStore(tmp_path / "exit.db")
     broker = FakeBroker(10000, 11000, {"AAPL": 10}, mode=mode,
-                        position_prices={"AAPL": 100}, next_close=time.time() + 3600)
+                        position_prices={"AAPL": 100}, next_close=time.time() + 3600,
+                        position_instruments=(
+                            {"AAPL": {"ticker": "AAPL", "isin": "US0378331005",
+                                      "exchange_id": "LSX", "currency": "EUR",
+                                      "data_symbol": "AAPL"}}
+                            if mode == "live" else None
+                        ))
     broker._capabilities = broker._capabilities.model_copy(update={"ioc_limit_exit": True})
     cfg = config().model_copy(update={"allow_live": mode == "live"})
     audit = AuditLog(store)
@@ -61,14 +67,9 @@ def test_exit_preflight_keeps_safeguards(tmp_path, mutation):
     assert all(order.status == "accepted" for order in broker.orders.values())
 
 
-class SellGraph:
-    def propagate(self, *args, **kwargs):
-        return {"final_decision_structured": {"rating": "Sell"}}, "Sell"
-
-
 def test_runner_routes_exit_through_coordinator_then_restores_remainder(tmp_path):
     store, broker, cfg, audit, intent = setup_exit(tmp_path)
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100)
     assert outcome.state == IntentState.SUBMITTED, outcome.reason
     sells = [order for order in broker.orders.values() if order.side == OrderSide.SELL
@@ -114,7 +115,7 @@ def test_trade_republic_gfd_limit_exit_cancels_remainder_then_restores_stops(tmp
     intent = build_intent({"rating": "Sell"}, None, "AAPL", "2026-10-01", "serial-market",
                           cfg, broker.snapshot(), 100)
 
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "serial-market", lambda _: 100)
 
     assert outcome.state == IntentState.SUBMITTED, outcome.reason
@@ -134,7 +135,7 @@ def test_pending_exit_rejects_changed_original_account_before_new_evidence(tmp_p
     from tradingagents.execution.approval import ApprovalPolicy
     from tradingagents.execution.pending import process_pending
     store, broker, cfg, audit, intent = setup_exit(tmp_path, mode="live")
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100, approval=ApprovalPolicy(), live_enabled=True)
     assert outcome.state == IntentState.PENDING_APPROVAL
     assert store.decide(outcome.intent.intent_id, "approve", "test", "operator")[0]
@@ -151,7 +152,7 @@ def test_pending_exit_rejects_changed_original_account_before_new_evidence(tmp_p
 def test_ioc_fill_restores_only_residual_shares(tmp_path, filled):
     store, broker, cfg, audit, intent = setup_exit(tmp_path)
     broker.ioc_fill_qty = filled
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100)
     assert outcome.state == IntentState.SUBMITTED, outcome.reason
     snapshot = broker.snapshot()
@@ -174,7 +175,7 @@ def test_unknown_exit_restart_preserves_reservation_without_resending(tmp_path):
     broker = MissingExitBroker(10000, 11000, {"AAPL": 10}, position_prices={"AAPL": 100},
                               next_close=time.time() + 3600, capabilities=original.capabilities())
     broker.orders = original.orders
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100)
     assert outcome.state == IntentState.UNKNOWN, outcome.reason
     restarted = ExecutionStore(tmp_path / "exit.db")
@@ -242,7 +243,7 @@ def test_marked_exit_cannot_fall_back_when_policy_changes(tmp_path, policy):
 def test_live_exit_requires_durable_human_approval_then_submits_exact_ioc(tmp_path):
     from tradingagents.execution.pending import process_pending
     store, broker, cfg, audit, intent = setup_exit(tmp_path, mode="live")
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100, live_enabled=True)
     assert outcome.state == IntentState.PENDING_APPROVAL
     assert outcome.intent.exit_protection_mode == "serial_ioc"
@@ -262,7 +263,7 @@ def test_live_exit_requires_durable_human_approval_then_submits_exact_ioc(tmp_pa
 def test_approved_live_exit_rechecks_exact_scope_and_permission(tmp_path, change):
     from tradingagents.execution.pending import process_pending
     store, broker, cfg, audit, intent = setup_exit(tmp_path, mode="live")
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100, live_enabled=True)
     assert outcome.state == IntentState.PENDING_APPROVAL
     if change == "approval":
@@ -283,7 +284,7 @@ def test_approved_live_exit_rechecks_exact_scope_and_permission(tmp_path, change
 def test_definitive_exit_rejection_restores_stop_before_return(tmp_path):
     store, broker, cfg, audit, intent = setup_exit(tmp_path)
     broker.fail_next = "error"
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100)
     assert outcome.state == IntentState.FAILED
     stops = [order for order in broker.snapshot().open_orders if order.order_type == "stop"]
@@ -301,7 +302,7 @@ def test_stop_fill_during_cancellation_aborts_ioc_and_restores_only_residual(tmp
         cancel(order_id)
 
     broker.cancel = fill_then_cancel
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100)
     assert outcome.state == IntentState.FAILED
     assert not [order for order in broker.orders.values() if order.time_in_force == "ioc"]
@@ -311,12 +312,11 @@ def test_stop_fill_during_cancellation_aborts_ioc_and_restores_only_residual(tmp
 
 
 def test_entry_parent_canceled_before_stop_and_full_exit(tmp_path):
-    from tests.test_post_fill_execution import Graph
     store = ExecutionStore(tmp_path / "parent.db")
     audit = AuditLog(store)
     broker = FakeBroker(10000, 10000, next_close=time.time() + 3600)
     cfg = config()
-    buy = run_ticker(Graph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    buy = submit_rating("Buy", "AAPL", "2026-10-01", cfg, broker, store, audit,
                      "entry-run", lambda _: 100)
     assert buy.state == IntentState.SUBMITTED
     broker.fill(buy.intent.client_order_id, 3, 100)
@@ -331,7 +331,7 @@ def test_entry_parent_canceled_before_stop_and_full_exit(tmp_path):
         cancel(order_id)
 
     broker.cancel = record_cancel
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100)
     assert outcome.state == IntentState.SUBMITTED, outcome.reason
     assert canceled[:2] == [parent_id, stop_id]
@@ -344,7 +344,7 @@ def test_pending_exit_respects_exhausted_run_budget_before_cancellation(tmp_path
     from tradingagents.execution.approval import ApprovalPolicy
     from tradingagents.execution.pending import process_pending
     store, broker, cfg, audit, intent = setup_exit(tmp_path)
-    queued = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    queued = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                         "exit-run", lambda _: 100, approval=ApprovalPolicy())
     assert store.decide(queued.intent.intent_id, "approve", "test", "operator")[0]
     assert process_pending(store, broker, cfg, audit, time.time(), deadline=5,
@@ -359,7 +359,7 @@ def test_unknown_exit_repairs_only_new_unreserved_holdings(tmp_path):
     broker = MissingExitBroker(10000, 11000, {"AAPL": 10}, position_prices={"AAPL": 100},
                               next_close=time.time() + 3600, capabilities=original.capabilities())
     broker.orders = original.orders
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100)
     assert outcome.state == IntentState.UNKNOWN
     broker.positions["AAPL"] = 13
@@ -374,7 +374,7 @@ def test_unknown_exit_reservation_never_makes_incomplete_order_book_complete(tmp
     broker = MissingExitBroker(10000, 11000, {"AAPL": 10}, position_prices={"AAPL": 100},
                               next_close=time.time() + 3600, capabilities=original.capabilities())
     broker.orders = original.orders
-    assert run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    assert submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                       "exit-run", lambda _: 100).state == IntentState.UNKNOWN
     broker.positions["AAPL"] = 13
     snapshot = broker.snapshot
@@ -391,7 +391,7 @@ def test_immutable_exit_reservation_overrides_mutated_intent_quantity(tmp_path):
     broker = MissingExitBroker(10000, 11000, {"AAPL": 10}, position_prices={"AAPL": 100},
                               next_close=time.time() + 3600, capabilities=original.capabilities())
     broker.orders = original.orders
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100)
     assert outcome.state == IntentState.UNKNOWN
     saved = store.get_intent(outcome.intent.intent_id)

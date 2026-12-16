@@ -159,11 +159,11 @@ def test_explicit_frozen_gate_position_must_match_full_exit_quantity():
 
 
 def test_real_runner_audit_provides_scoped_exit_measurement(tmp_path):
-    from tests.test_post_fill_exit_execution import SellGraph, setup_exit
-    from tradingagents.execution.runner import run_ticker
+    from tests.prepared_execution import submit_rating
+    from tests.test_post_fill_exit_execution import setup_exit
 
     store, broker, cfg, audit, _ = setup_exit(tmp_path)
-    outcome = run_ticker(SellGraph(), "AAPL", "2026-10-01", cfg, broker, store, audit,
+    outcome = submit_rating("Sell", "AAPL", "2026-10-01", cfg, broker, store, audit,
                          "exit-run", lambda _: 100)
     assert outcome.state == "submitted", outcome.reason
     result = report(audit.events(), [outcome.intent], protection_policy=cfg.protection)

@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from tradingagents.dataflows.traderepublic_market_data import (
     calculate_indicators,
+    candle_coverage,
     candles_to_frame,
     provider_candle_range,
     require_fresh_candles,
@@ -48,9 +49,11 @@ from tradingagents.execution.gate import evaluate
 from tradingagents.execution.live_authorization import (
     LiveAuthorizationError,
     build_live_evaluation_report,
+    market_open_series,
     market_price_series,
     require_live_authorization,
 )
+from tradingagents.execution.mandate import AgentMandate, mandate_request_key
 from tradingagents.execution.models import CancellationRequest, OrderIntent, OrderSide
 from tradingagents.execution.store import ExecutionStore
 from tradingagents.research.models import (
@@ -59,6 +62,7 @@ from tradingagents.research.models import (
     ResearchCoverageGap,
     ResearchItem,
 )
+from tradingagents.research.provenance import enrich_research_provenance
 from tradingagents.research.traderepublic import (
     company_context as build_company_context,
     research_news as build_research_news,
@@ -77,7 +81,8 @@ class TradeRepublicService:
                  store: ExecutionStore | None = None, audit: AuditLog | None = None,
                  max_candle_age_seconds: float = 7 * 86400,
                  policy_store: PolicyStore | None = None,
-                 live_report_provider=None):
+                 live_report_provider=None, operator_tier: str = "stage", stream_owner=None,
+                 operator_client: str | None = None, operator_lease: dict | None = None):
         self.broker = broker or TradeRepublicBroker()
         self.config = config
         self.store = store
@@ -85,6 +90,120 @@ class TradeRepublicService:
         self.max_candle_age_seconds = max_candle_age_seconds
         self.policy_store = policy_store
         self.live_report_provider = live_report_provider
+        self.operator_tier = operator_tier
+        self.operator_client = operator_client if operator_client in {
+            None,
+            "claude_code", "codex", "opencode", "unknown",
+        } else "unknown"
+        self.stream_owner = stream_owner
+        self.operator_lease = operator_lease or self._operator_lease_from_environment()
+
+    @staticmethod
+    def _operator_lease_from_environment() -> dict | None:
+        if os.environ.get("TRADINGAGENTS_OPERATOR_SCHEDULED") != "1":
+            return None
+        try:
+            fencing_token = int(os.environ.get("TRADINGAGENTS_OPERATOR_LEASE_FENCE", ""))
+        except ValueError:
+            return {}
+        return {
+            "scope_type": "mandate",
+            "scope_id": os.environ.get("TRADINGAGENTS_OPERATOR_LEASE_SCOPE", ""),
+            "lease_id": os.environ.get("TRADINGAGENTS_OPERATOR_LEASE_ID", ""),
+            "token": os.environ.get("TRADINGAGENTS_OPERATOR_LEASE_TOKEN", ""),
+            "fencing_token": fencing_token,
+        }
+
+    def _assert_operator_session_lease(self) -> None:
+        if os.environ.get("TRADINGAGENTS_OPERATOR_SCHEDULED") != "1":
+            return
+        if (not isinstance(self.operator_lease, dict)
+                or not self._decision_store().operator_lease_is_current(self.operator_lease)):
+            raise PermissionError("operator_session_lease_lost")
+
+    def _realtime_stream(self):
+        if self.stream_owner is None:
+            from tradingagents.execution.realtime_stream import PersistentTradeRepublicStream
+
+            account_hint = (
+                getattr(self.broker, "phone", None)
+                or os.environ.get("TRADINGAGENTS_TR_PHONE", "")
+                or "keyring-account"
+            )
+            account_scope = "live:" + hashlib.sha256(account_hint.encode()).hexdigest()[:24]
+            self.stream_owner = PersistentTradeRepublicStream(
+                self.broker._client_factory, account_scope=account_scope,
+            )
+        return self.stream_owner
+
+    async def market_snapshot(self, listings: list[dict[str, str]] | None = None) -> dict:
+        owner = self._realtime_stream()
+        await owner.start()
+        mandate = self._decision_store().active_agent_mandate(owner.cache.account_scope, "live")
+        if mandate is not None:
+            allowed = {(item.isin, item.exchange_id) for item in mandate.universe}
+            if listings is None:
+                listings = [
+                    {"isin": item.isin, "exchange_id": item.exchange_id}
+                    for item in mandate.universe
+                ]
+            elif any(
+                (str(item.get("isin", "")).upper(), str(item.get("exchange_id", "")).upper())
+                not in allowed
+                for item in listings
+                if isinstance(item, dict)
+            ):
+                raise PermissionError("listing_outside_mandate")
+        return await owner.market_snapshot(listings)
+
+    async def wait_for_trigger(
+        self, conditions: list[dict], timeout_seconds: float
+    ) -> dict:
+        self._assert_operator_session_lease()
+        from tradingagents.traderepublic_triggers import (
+            MAX_TRIGGER_WAIT_SECONDS,
+            normalize_trigger_conditions,
+        )
+
+        normalized = normalize_trigger_conditions(conditions)
+        if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(timeout_seconds) or timeout_seconds <= 0
+                or timeout_seconds > MAX_TRIGGER_WAIT_SECONDS):
+            raise ValueError("timeout_seconds exceeds the configured server cap")
+        owner = self._realtime_stream()
+        review_requested = any(
+            item["kind"] == "review_pending" for item in normalized
+        )
+        store = None
+        started = time.monotonic()
+        if review_requested:
+            await owner.start()
+            store = self._decision_store()
+            events = store.list_review_events(
+                owner.cache.account_scope, "live", now=time.time(),
+            )
+            await owner.cache.synchronize_review_events(events)
+        result = await owner.wait_for_trigger(normalized, timeout_seconds)
+        while review_requested and result.get("kind") == "review_pending":
+            self._assert_operator_session_lease()
+            event_id = result.get("event_id")
+            still_pending = store.list_review_events(
+                owner.cache.account_scope, "live", now=time.time(),
+            )
+            if any(event["event_id"] == event_id for event in still_pending):
+                return result
+            if isinstance(event_id, str):
+                await owner.cache.remove_review_events([event_id])
+            remaining = float(timeout_seconds) - (time.monotonic() - started)
+            if remaining <= 0:
+                return {
+                    "status": "timeout",
+                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            result = await owner.wait_for_trigger(normalized, remaining)
+        if result.get("kind") == "review_pending":
+            self._assert_operator_session_lease()
+        return result
 
     def _provider_call(self, callback):
         def action(client):
@@ -111,6 +230,23 @@ class TradeRepublicService:
             self.store = ExecutionStore(execution_home() / "state.db")
         return self.store
 
+    @staticmethod
+    def _active_mandate(store: ExecutionStore, snapshot) -> AgentMandate | None:
+        account_scope = getattr(snapshot, "account_key", None)
+        environment = getattr(snapshot, "account_mode", None)
+        if not isinstance(account_scope, str) or not account_scope or environment not in {
+            "live", "paper", "shadow", "blind",
+        }:
+            return None
+        return store.active_agent_mandate(account_scope, environment)
+
+    def _effective_tier(self, mandate: AgentMandate | None) -> str:
+        ranks = {"analyze": 0, "stage": 1, "live_auto_bounded": 2}
+        server_tier = self.operator_tier if self.operator_tier in ranks else "stage"
+        if mandate is None:
+            return server_tier
+        return min((server_tier, mandate.tier), key=lambda tier: ranks[tier])
+
     def _decision_candidates(self, candidate_isins: list[str] | None) -> list[dict]:
         briefs = []
         for isin in normalize_candidate_isins(candidate_isins):
@@ -131,6 +267,57 @@ class TradeRepublicService:
                 ],
             })
         return briefs
+
+    def _decision_evaluation_results(self, *, store, account_key: str, account_mode: str,
+                                     as_of: datetime, records: list[dict]) -> list[dict]:
+        persisted = store.list_decision_evaluation_results(
+            "account", account_key, account_mode, as_of=as_of.isoformat(),
+            limit=(self.config.decision_context.max_records if self.config is not None else 10),
+        )
+        known = {item["decision_id"] for item in persisted}
+        from tradingagents.default_config import DEFAULT_CONFIG
+
+        benchmark = str(DEFAULT_CONFIG.get("benchmark_ticker") or "SPY").strip().upper()
+        for record in records:
+            decision_id = record.get("decision_id")
+            if not isinstance(decision_id, str) or decision_id in known:
+                continue
+            claim = {
+                "schema_version": 1,
+                "decision_id": decision_id,
+                "decision_as_of": record.get("as_of"),
+                "available_as_of": as_of.isoformat().replace("+00:00", "Z"),
+                "environment": "shadow" if account_key.startswith("shadow:") else account_mode,
+                "execution_status": "unavailable",
+                "orders": None,
+                "filled_quantity": None,
+                "open_order_quantity": None,
+                "unresolved_quantity": None,
+                "cancelled_quantity": None,
+                "fees": None,
+                "currency": None,
+                "realized_pnl": None,
+                "open_exposure": None,
+                "hypothetical_horizon_returns": {
+                    "5d": {"return_pct": None, "benchmark": benchmark,
+                           "missing_reason": "historical_result_not_available"},
+                    "20d": {"return_pct": None, "benchmark": benchmark,
+                            "missing_reason": "historical_result_not_available"},
+                },
+                "missing_data_reasons": [
+                    "verified_fill_result_not_persisted",
+                    "instrument_currency_not_verified",
+                    "historical_price_result_not_persisted",
+                ],
+            }
+            claim["source_fingerprint"] = hashlib.sha256(json.dumps(
+                {key: value for key, value in claim.items() if key != "available_as_of"},
+                sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            ).encode("utf-8")).hexdigest()
+            persisted.append(claim)
+            if len(persisted) >= (self.config.decision_context.max_records if self.config else 10):
+                break
+        return persisted
 
     def _decision_risk_mandate(self) -> dict:
         config = self.config
@@ -155,16 +342,49 @@ class TradeRepublicService:
             "kill_switch_active": store.kill_switch().active,
         }
 
-    def decision_context(self, candidate_isins: list[str] | None = None) -> dict:
+    def decision_context(
+        self, candidate_isins: list[str] | None = None, client_request_id: str | None = None,
+        mandate_id: str | None = None,
+    ) -> dict:
         """Return bounded structured memory beside a fresh, authoritative account view."""
         account = self.account_snapshot()
         account_key = account.pop("account_key", None)
+        account_mode = account.get("account_mode", "live")
+        if account_mode not in {"live", "paper"}:
+            account_mode = "live"
         now = datetime.now(timezone.utc)
         store = self._decision_store()
         records = (
-            store.list_decision_records("account", account_key, "live", as_of=now.isoformat())
+            store.list_decision_records("account", account_key, account_mode, as_of=now.isoformat())
             if isinstance(account_key, str) and account_key.strip()
             else []
+        )
+        if isinstance(account_key, str) and account_key.strip():
+            self._decision_evaluation_results(
+                store=store, account_key=account_key, account_mode=account_mode,
+                as_of=now, records=records,
+            )
+
+        now = datetime.now(timezone.utc)
+        records = (
+            store.list_decision_records("account", account_key, account_mode, as_of=now.isoformat())
+            if isinstance(account_key, str) and account_key.strip()
+            else []
+        )
+        execution_results = (
+            store.list_decision_evaluation_results(
+                "account", account_key, account_mode, as_of=now.isoformat(),
+                limit=(self.config.decision_context.max_records if self.config is not None else 10),
+            )
+            if isinstance(account_key, str) and account_key.strip() else []
+        )
+        result_ids = {item["decision_id"] for item in execution_results}
+        execution_results.extend(
+            item for item in self._decision_evaluation_results(
+                store=store, account_key=account_key, account_mode=account_mode,
+                as_of=now, records=records,
+            )
+            if item.get("decision_id") not in result_ids
         )
         policy = self.config.decision_context if self.config is not None else DecisionContextPolicy()
         context = build_decision_context(
@@ -174,14 +394,47 @@ class TradeRepublicService:
             records=records,
             decision_time=now,
             policy=policy,
+            execution_results=execution_results,
         )
         context["journal_status"] = "available" if account_key else "unavailable_account_identity"
+        mandate = (
+            store.active_agent_mandate(account_key, account_mode)
+            if isinstance(account_key, str) and account_key else None
+        )
+        context["active_mandate"] = (
+            {
+                "mandate_id": mandate.mandate_id,
+                "revision": mandate.revision,
+                "environment": mandate.environment,
+                "tier": mandate.tier,
+                "universe": [item.model_dump(mode="json") for item in mandate.universe],
+                "max_orders_per_session": mandate.max_orders_per_session,
+                "max_notional_per_session": mandate.max_notional_per_session,
+                "valid_from": mandate.valid_from.isoformat(),
+                "valid_until": mandate.valid_until.isoformat(),
+                "max_wait_seconds": mandate.max_wait_seconds,
+                "max_session_minutes": mandate.max_session_minutes,
+                "playbook": [item.model_dump(mode="json") for item in mandate.playbook],
+            }
+            if mandate is not None else None
+        )
+        context["request_status"] = None
+        if (mandate is not None and isinstance(client_request_id, str)
+                and client_request_id.strip()):
+            context["request_status"] = store.get_mandate_request(
+                environment=account_mode, account_scope=account_key, mandate_id=mandate_id or mandate.mandate_id,
+                operation="order", client_request_id=client_request_id,
+            )
         return context
 
     def record_decision(self, record: dict) -> dict:
         """Append a compact assertion scoped to the current authenticated account."""
+        self._assert_operator_session_lease()
         account = self.account_snapshot()
         account_key = account.get("account_key")
+        account_mode = account.get("account_mode", "live")
+        if account_mode not in {"live", "paper"}:
+            account_mode = "live"
         if not isinstance(account_key, str) or not account_key.strip():
             raise ValueError("decision journal requires an authenticated account identity")
         try:
@@ -204,12 +457,14 @@ class TradeRepublicService:
             created_at=now,
             source_fingerprint=source_fingerprint,
         )
+        self._assert_operator_session_lease()
         recorded = self._decision_store().append_decision_record(
-            "account", account_key, "live", validated.model_dump(mode="json")
+            "account", account_key, account_mode, validated.model_dump(mode="json")
         )
         return {
             "recorded": recorded,
             "decision_id": validated.decision_id,
+            "acknowledged_event_ids": list(validated.review_event_ids),
             "as_of": validated.as_of.isoformat().replace("+00:00", "Z"),
         }
 
@@ -224,10 +479,13 @@ class TradeRepublicService:
         return [item.model_dump(mode="json") for item in self._provider_call(action)]
 
     def instrument(self, isin: str, exchange_id: str | None = None) -> dict:
+        return self._instrument_model(isin, exchange_id).model_dump(mode="json")
+
+    def _instrument_model(self, isin: str, exchange_id: str | None = None) -> InstrumentIdentity:
         async def action(provider):
             return await provider.instrument(isin, exchange_id)
 
-        return self._provider_call(action).model_dump(mode="json")
+        return self._provider_call(action)
 
     def quote(self, isin: str, exchange_id: str | None = None) -> dict:
         async def action(provider):
@@ -235,19 +493,18 @@ class TradeRepublicService:
 
         return self._provider_call(action).model_dump(mode="json")
 
+    def _quote_for_identity(self, identity: InstrumentIdentity) -> dict:
+        async def action(provider):
+            return await provider.quote_for_identity(identity)
+
+        return self._provider_call(action).model_dump(mode="json")
+
     def candles(self, isin: str, *, range_: str = "1y",
                 exchange_id: str | None = None) -> dict:
-        provider_range = provider_candle_range(range_)
-
-        async def action(provider):
-            instrument = await provider.instrument(isin, exchange_id)
-            rows = await provider.candles(isin, provider_range, exchange_id)
-            rows = require_fresh_candles(rows, max_age=self.max_candle_age_seconds)
-            rows = select_candle_history(rows, range_)
-            frame = candles_to_frame(instrument, rows)
-            return instrument, rows, frame
-
-        instrument, rows, frame = self._provider_call(action)
+        instrument, rows = self._instrument_and_candles(isin, exchange_id, range_)
+        frame = candles_to_frame(
+            instrument, rows, requested_range=range_,
+        )
         return {
             "instrument": instrument.model_dump(mode="json"),
             "source": "trade_republic",
@@ -256,21 +513,63 @@ class TradeRepublicService:
             "as_of": rows[-1].timestamp.isoformat(),
             "candles": [row.model_dump(mode="json") for row in rows],
             "count": len(rows),
+            "data_timestamp": rows[-1].timestamp.isoformat(),
+            "coverage": candle_coverage(frame, range_),
         }
 
     def analyze(self, isin: str, indicators: list[str], *, range_: str = "1y",
                 exchange_id: str | None = None) -> dict:
+        instrument, rows = self._instrument_and_candles(isin, exchange_id, range_)
+        return self._analyze_rows(instrument, rows, indicators, range_)
+
+    def _instrument_and_candles(
+        self, isin: str, exchange_id: str | None, range_: str
+    ) -> tuple[InstrumentIdentity, list]:
         provider_range = provider_candle_range(range_)
+        cutoff = datetime.now(timezone.utc)
 
         async def action(provider):
             instrument = await provider.instrument(isin, exchange_id)
-            rows = await provider.candles(isin, provider_range, exchange_id)
-            rows = require_fresh_candles(rows, max_age=self.max_candle_age_seconds)
-            rows = select_candle_history(rows, range_)
+            rows = await provider.candles(
+                instrument.isin, provider_range, instrument.exchange_id
+            )
             return instrument, rows
 
         instrument, rows = self._provider_call(action)
-        result = calculate_indicators(candles_to_frame(instrument, rows), indicators)
+        rows = require_fresh_candles(rows, now=cutoff, max_age=self.max_candle_age_seconds)
+        rows = select_candle_history(rows, range_)
+        candles_to_frame(instrument, rows, decision_cutoff=cutoff, requested_range=range_)
+        return instrument, rows
+
+    def _candles_for_identity(
+        self, instrument: InstrumentIdentity, range_: str, *, decision_cutoff: datetime | None = None
+    ) -> list:
+        provider_range = provider_candle_range(range_)
+        cutoff = decision_cutoff or datetime.now(timezone.utc)
+
+        async def action(provider):
+            return await provider.candles(
+                instrument.isin, provider_range, instrument.exchange_id
+            )
+
+        rows = self._provider_call(action)
+        rows = require_fresh_candles(rows, now=cutoff, max_age=self.max_candle_age_seconds)
+        rows = select_candle_history(rows, range_)
+        candles_to_frame(instrument, rows, decision_cutoff=cutoff, requested_range=range_)
+        return rows
+
+    @staticmethod
+    def _analyze_rows(
+        instrument: InstrumentIdentity, rows: list, indicators: list[str], range_: str,
+        *, decision_cutoff: datetime | None = None,
+    ) -> dict:
+        cutoff = decision_cutoff or datetime.now(timezone.utc)
+        result = calculate_indicators(
+            candles_to_frame(instrument, rows, decision_cutoff=cutoff, requested_range=range_),
+            indicators,
+            decision_cutoff=cutoff,
+            requested_range=range_,
+        )
         result.update({
             "requested_range": range_,
             "first_timestamp": rows[0].timestamp.isoformat(),
@@ -289,12 +588,21 @@ class TradeRepublicService:
         exchange_id: str | None = None,
     ) -> dict:
         identity = self.instrument(isin, exchange_id) if isin else None
-        return build_research_news(
+        return self._research_news_for_identity(
             query=query,
             start_date=start_date,
             end_date=end_date,
             limit=limit,
             identity=identity,
+        )
+
+    @staticmethod
+    def _research_news_for_identity(
+        *, query: str, start_date: str, end_date: str, limit: int, identity: dict | None
+    ) -> dict:
+        return build_research_news(
+            query=query, start_date=start_date, end_date=end_date,
+            limit=limit, identity=identity,
         )
 
     def company_context(
@@ -307,11 +615,17 @@ class TradeRepublicService:
     ) -> dict:
         identity = self.instrument(isin, exchange_id)
         date = as_of or datetime.now(timezone.utc).date().isoformat()
-        return build_company_context(
+        return self._company_context_for_identity(
             identity=identity,
             as_of=date,
             lookback_days=lookback_days,
         )
+
+    @staticmethod
+    def _company_context_for_identity(
+        *, identity: dict, as_of: str, lookback_days: int
+    ) -> dict:
+        return build_company_context(identity=identity, as_of=as_of, lookback_days=lookback_days)
 
     def research_bundle(
         self,
@@ -325,6 +639,8 @@ class TradeRepublicService:
         news_end_date: str | None = None,
         news_limit: int = 10,
         company_lookback_days: int = 365,
+        include_history: bool = True,
+        include_portfolio_context: bool = True,
     ) -> dict:
         """Join account/favorites context with one exact candidate's evidence."""
         from tradingagents.dataflows.traderepublic_market_data import SUPPORTED_INDICATORS
@@ -340,6 +656,8 @@ class TradeRepublicService:
             raise ValueError("research bundle news_limit must be between 1 and 20")
         if type(company_lookback_days) is not int or not 1 <= company_lookback_days <= 3650:
             raise ValueError("company_lookback_days must be between 1 and 3650")
+        if type(include_history) is not bool or type(include_portfolio_context) is not bool:
+            raise ValueError("research bundle include flags must be booleans")
 
         identity = self.instrument(isin, exchange_id)
         symbol = identity.get("name") or identity.get("ticker") or identity["isin"]
@@ -356,47 +674,57 @@ class TradeRepublicService:
                 gaps.append({"provider": provider, "source_name": provider, "reason": "request_failed"})
                 return fallback
 
-        account = capture("trade_republic_account", self.account_snapshot, {"status": "unavailable"})
-        if isinstance(account, dict):
-            account = dict(account)
-            account.pop("account_key", None)
+        if include_portfolio_context:
+            account = capture("trade_republic_account", self.account_snapshot, {"status": "unavailable"})
+            if isinstance(account, dict):
+                account = dict(account)
+                account.pop("account_key", None)
+            else:
+                account = {"status": "unavailable"}
+            favorites = capture("trade_republic_favorites", self.watchlists, [])
+            if not isinstance(favorites, list):
+                favorites = []
         else:
-            account = {"status": "unavailable"}
-        favorites = capture("trade_republic_favorites", self.watchlists, [])
-        if not isinstance(favorites, list):
+            account = {}
             favorites = []
 
+        instrument_model = InstrumentIdentity.model_validate(identity)
         quote = capture(
             "trade_republic_quote",
-            lambda: self.quote(isin, exchange_id),
+            lambda: self._quote_for_identity(instrument_model),
             None,
         )
-        candles = capture(
+        rows = capture(
             "trade_republic_history",
-            lambda: self.candles(isin, range_=range_, exchange_id=exchange_id),
-            {"candles": [], "count": 0},
+            lambda: self._candles_for_identity(
+                instrument_model, range_, decision_cutoff=now,
+            ),
+            [],
         )
         analysis = capture(
             "trade_republic_indicators",
-            lambda: self.analyze(isin, indicators, range_=range_, exchange_id=exchange_id),
+            lambda: self._analyze_rows(
+                instrument_model, rows, indicators, range_, decision_cutoff=now,
+            ),
             {},
         )
         news = capture(
             "research_news",
-            lambda: self.research_news(
+            lambda: self._research_news_for_identity(
                 query=query,
                 start_date=start_date,
                 end_date=end_date,
                 limit=news_limit,
-                isin=isin,
-                exchange_id=exchange_id,
+                identity=identity,
             ),
             {"items": [], "coverage_gaps": [{"provider": "multi_source", "reason": "unavailable"}]},
         )
         context = capture(
             "company_context",
-            lambda: self.company_context(
-                isin, exchange_id, as_of=now.date().isoformat(), lookback_days=company_lookback_days
+            lambda: self._company_context_for_identity(
+                identity=identity,
+                as_of=now.date().isoformat(),
+                lookback_days=company_lookback_days,
             ),
             {"profile": {"status": "unavailable"}, "company_facts": {"items": []},
              "filings": {"items": []}, "coverage_gaps": [{"provider": "multi_source", "reason": "unavailable"}]},
@@ -439,6 +767,9 @@ class TradeRepublicService:
                     gaps.append({"provider": "company_profile", "source_name": "company_profile",
                                  "reason": "invalid_item"})
 
+        news_items = enrich_research_provenance(news_items)
+        company_items = enrich_research_provenance(company_items)
+
         for source in (news, context):
             if isinstance(source, dict):
                 for gap in source.get("coverage_gaps", []):
@@ -451,12 +782,13 @@ class TradeRepublicService:
         instrument_fields = {name: identity[name] for name in (
             "isin", "exchange_id", "ticker", "name", "currency", "data_symbol",
         ) if identity.get(name) is not None}
-        history = candles.get("candles", []) if isinstance(candles, dict) else []
+        history = [row.model_dump(mode="json") for row in rows] if include_history else []
         candidate_payload = {
             "instrument": instrument_fields,
             "decision_time": now.isoformat(),
             "quote": quote if isinstance(quote, dict) else None,
-            "history": history if isinstance(history, list) else [],
+            "history": history,
+            "history_included": include_history,
             "indicators": indicator_values,
             "news": [item.model_dump(mode="json") for item in news_items],
             "company_context": [item.model_dump(mode="json") for item in company_items],
@@ -479,11 +811,13 @@ class TradeRepublicService:
             "decision_time": now.isoformat(),
             "account_context": account,
             "favorites_context": favorites,
+            "portfolio_context_included": include_portfolio_context,
             "candidate": candidate.model_dump(mode="json"),
             "coverage_gaps": candidate_payload["coverage_gaps"],
         }
         outer_payload["fingerprint"] = hashlib.sha256(json.dumps(
             {"account_context": account, "favorites_context": favorites,
+             "portfolio_context_included": include_portfolio_context,
              "candidate_fingerprint": candidate.fingerprint},
             sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str,
         ).encode("utf-8")).hexdigest()
@@ -587,6 +921,8 @@ class TradeRepublicService:
         # Account keys are already opaque hashes for Trade Republic. Hash again
         # so injected/fake adapters cannot persist their raw account label here.
         key = hashlib.sha256(account_key.encode("utf-8")).hexdigest()[:32]
+        if account_key.startswith("shadow:"):
+            key = f"shadow:{key}"
         return key, mode
 
     @staticmethod
@@ -601,13 +937,83 @@ class TradeRepublicService:
         }
         return result
 
-    def request_cancel_order(self, order_id: str) -> dict:
+    @staticmethod
+    def _mandate_cancel_replay(saved: dict, store: ExecutionStore) -> dict:
+        linked_id = saved.get("linked_request_id")
+        linked = store.get_cancellation_request(linked_id) if isinstance(linked_id, str) else None
+        state = linked.get("state") if linked is not None else saved.get("state", "unknown")
+        if state == "reserved":
+            state = "unknown"
+        return {
+            "state": state,
+            "reason": "existing_request_state; reconcile before any retry",
+            "request_id": linked_id,
+            "order_id": saved.get("order_id"),
+            "client_request_id": saved.get("client_request_id"),
+            "decision_id": saved.get("decision_id"),
+            "mandate_id": saved.get("mandate_id"),
+            "idempotent_replay": True,
+            "replacement_allowed": bool(linked and linked.get("state") in {
+                "canceled", "filled", "rejected", "expired",
+            }),
+        }
+
+    def request_cancel_order(
+        self, order_id: str, *, client_request_id: str | None = None,
+        decision_id: str | None = None, mandate_id: str | None = None,
+    ) -> dict:
         """Stage one exact open order for owner approval; never dispatch here."""
+        self._assert_operator_session_lease()
+        if self.operator_tier == "analyze":
+            raise PermissionError("agent tier does not permit cancellation requests")
         if not isinstance(order_id, str) or not order_id.strip():
             raise ValueError("a broker order id is required")
         store = self._decision_store()
         if self.audit is None:
             self.audit = AuditLog(store)
+        snapshot = self.broker.snapshot()
+        account_scope = getattr(snapshot, "account_key", None)
+        environment = getattr(snapshot, "account_mode", None)
+        if not isinstance(account_scope, str) or not account_scope or environment not in {"live", "paper"}:
+            raise ValueError("mandate_account_scope_unavailable")
+        operator_clients = {"claude_code", "codex", "opencode"}
+        if self.operator_client is not None and self.operator_client not in operator_clients:
+            raise PermissionError("operator_client_identity_unavailable")
+        mandated = self.operator_client in operator_clients or any(
+            value is not None for value in (client_request_id, decision_id, mandate_id)
+        )
+        if mandated and (
+            not isinstance(client_request_id, str) or not client_request_id
+            or not isinstance(decision_id, str) or not decision_id
+            or not isinstance(mandate_id, str) or not mandate_id
+        ):
+            raise PermissionError("mandated_cancellation_requires_request_key_and_decision")
+        if mandated:
+            prior = store.get_mandate_request(
+                environment=environment, account_scope=account_scope,
+                mandate_id=mandate_id, operation="cancel", client_request_id=client_request_id,
+            )
+            if prior is not None:
+                original_payload = prior.get("request_payload")
+                if not isinstance(original_payload, dict):
+                    raise ValueError("cancellation request has no recoverable payload")
+                payload = dict(original_payload)
+                payload.update({
+                    "order_id": order_id, "mandate_id": mandate_id,
+                    "client_request_id": client_request_id, "decision_id": decision_id,
+                    "operator_client": self.operator_client,
+                })
+                saved = store.reserve_mandate_request(
+                    environment=environment, account_scope=account_scope,
+                    mandate_id=mandate_id, operation="cancel",
+                    client_request_id=client_request_id, payload=payload, notional=0,
+                )
+                return self._mandate_cancel_replay(saved, store)
+            mandate = store.active_agent_mandate(account_scope, environment)
+            if mandate is None or mandate.mandate_id != mandate_id:
+                raise PermissionError("active_mandate_unavailable")
+            if self._effective_tier(mandate) == "analyze":
+                raise PermissionError("agent tier does not permit cancellation requests")
 
         async def open_orders(provider):
             return await provider.orders_snapshot(terminated=False)
@@ -633,7 +1039,30 @@ class TradeRepublicService:
                 "status_before": status, "replacement_allowed": True,
             }
 
-        account_key, mode = self._cancel_scope(self.broker.snapshot())
+        if mandated:
+            listing = (order.instrument.isin, order.instrument.exchange_id)
+            if listing not in {(item.isin, item.exchange_id) for item in mandate.universe}:
+                raise PermissionError("listing_outside_mandate")
+            payload = {
+                "mandate_id": mandate.mandate_id, "mandate_revision": mandate.revision,
+                "client_request_id": client_request_id, "decision_id": decision_id,
+                "operator_client": self.operator_client, "order_id": order.order_id,
+                "isin": order.instrument.isin, "exchange_id": order.instrument.exchange_id,
+                "side": getattr(order.side, "value", str(order.side)),
+                "quantity": str(order.quantity),
+                "filled_quantity": str(order.filled_quantity), "order_type": order.order_type,
+                "status_before": status,
+            }
+            reservation = store.reserve_mandate_request(
+                environment=environment, account_scope=account_scope,
+                mandate_id=mandate.mandate_id, operation="cancel",
+                client_request_id=client_request_id, payload=payload, notional=0,
+            )
+            if not reservation["created"]:
+                return self._mandate_cancel_replay(reservation, store)
+            mandate_request_key = reservation["request_key"]
+
+        account_key, mode = self._cancel_scope(snapshot)
         now = datetime.now(timezone.utc)
         request = CancellationRequest(
             request_id=uuid4().hex,
@@ -651,8 +1080,18 @@ class TradeRepublicService:
             requested_at=now,
             expires_at=now + timedelta(minutes=30),
             nonce=secrets.token_hex(16),
+            mandate_id=mandate.mandate_id if mandated else None,
+            mandate_revision=mandate.revision if mandated else None,
+            operator_client=self.operator_client if mandated else None,
+            client_request_id=client_request_id if mandated else None,
+            decision_id=decision_id if mandated else None,
         )
-        saved = store.create_cancellation_request(request)
+        with store.execution_lock():
+            saved = store.create_cancellation_request(request)
+        if mandated:
+            store.update_mandate_request(
+                mandate_request_key, state="pending_approval", linked_request_id=saved["request_id"],
+            )
         event = (
             "traderepublic_cancel_approval_pending"
             if saved["request_id"] == request.request_id
@@ -663,6 +1102,11 @@ class TradeRepublicService:
             "instrument_isin": saved["instrument_isin"], "status_before": saved["status_before"],
             "filled_quantity": saved["filled_quantity"], "mode": saved["mode"],
             "state": saved["state"],
+            "mandate_id": mandate.mandate_id if mandated else None,
+            "mandate_revision": mandate.revision if mandated else None,
+            "client": self.operator_client if mandated else None,
+            "client_request_id": client_request_id if mandated else None,
+            "decision_id": decision_id if mandated else None,
         })
         return self.public_cancellation_request(saved)
 
@@ -827,7 +1271,7 @@ class TradeRepublicService:
     def _live_evaluation_report(self, config, store):
         if self.live_report_provider is not None:
             return self.live_report_provider(config, store)
-        return build_live_evaluation_report(config, store, market_price_series)
+        return build_live_evaluation_report(config, store, market_price_series, market_open_series)
 
     def _intent(self, *, isin: str, exchange_id: str | None, side: str,
                 quantity: int, order_type: str, limit_price: float | None,
@@ -876,6 +1320,7 @@ class TradeRepublicService:
             ticker=identity.data_symbol or identity.ticker,
             instrument_isin=identity.isin,
             exchange_id=identity.exchange_id,
+            instrument_currency=identity.currency,
             trade_date=now.date().isoformat(),
             execution_date=now.date().isoformat(),
             side=direction,
@@ -895,15 +1340,26 @@ class TradeRepublicService:
         config, store, _audit = self._runtime()
         identity = self._provider_call(lambda provider: provider.instrument(isin, exchange_id))
         quote = self._provider_call(lambda provider: provider.quote(isin, identity.exchange_id))
-        account = self._provider_call(self._account)
+        snapshot = self.broker.snapshot()
+        if isinstance(snapshot.account_key, str) and snapshot.account_key.startswith("shadow:"):
+            from types import SimpleNamespace
+
+            account = SimpleNamespace(available_cash=SimpleNamespace(currency=snapshot.currency))
+        else:
+            account = self._provider_call(self._account)
         if account.available_cash.currency != identity.currency:
             raise ValueError("order currency must match the Trade Republic cash currency")
-        snapshot = self.broker.snapshot()
         intent = self._intent(
             isin=isin, exchange_id=identity.exchange_id, side=side,
             quantity=quantity, order_type=order_type, limit_price=limit_price,
             snapshot=snapshot, account_currency=account.available_cash.currency, quote=quote,
         )
+        market_open_for = getattr(self.broker, "market_open_for", None)
+        if callable(market_open_for):
+            try:
+                snapshot = snapshot.model_copy(update={"market_open": bool(market_open_for(intent))})
+            except Exception:
+                snapshot = snapshot.model_copy(update={"market_open": False})
         if (intent.side == OrderSide.BUY and intent.order_type == "market"
                 and config.protection is not None and config.protection.enabled):
             raise ValueError("protected market buys are unsupported; use a limit order")
@@ -911,10 +1367,11 @@ class TradeRepublicService:
             intent, snapshot, config, store,
             live_enabled=(snapshot.account_mode == "live"),
             protection_capabilities=self.broker.capabilities(),
+            persist_drawdown_observation=False,
         )
         return {
             "gate": {"ok": result.ok, "reason": result.reason,
-                     "approved_quantity": result.intent.qty},
+                     "approved_quantity": result.intent.qty if result.ok else 0},
             "intent": result.intent.model_dump(mode="json"),
             "quote": {
                 "bid": str(quote.bid), "ask": str(quote.ask),
@@ -926,91 +1383,326 @@ class TradeRepublicService:
             "snapshot_at": snapshot.observed_at,
         }
 
-    def request_order(self, **request) -> dict:
+    @staticmethod
+    def _normalized_order_value(value) -> str | None:
+        if value is None:
+            return None
+        number = Decimal(str(value))
+        if not number.is_finite():
+            raise ValueError("order terms must be finite")
+        return format(number.normalize(), "f")
+
+    def _mandate_order_payload(
+        self, *, request: dict, mandate: AgentMandate, client_request_id: str,
+        decision_id: str, account_scope: str, environment: str,
+    ) -> tuple[dict, str, str]:
+        request_key = mandate_request_key(
+            environment, account_scope, mandate.mandate_id, "order", client_request_id,
+        )
+        stable_id = f"agent-{request_key[:32]}"
+        isin = str(request.get("isin", "")).strip().upper()
+        exchange_id = str(request.get("exchange_id", "")).strip().upper()
+        payload = {
+            "mandate_revision": mandate.revision,
+            "mandate_id": mandate.mandate_id,
+            "client_request_id": client_request_id,
+            "decision_id": decision_id,
+            "operator_client": self.operator_client,
+            "intent_id": stable_id,
+            "client_order_id": f"ta-{request_key[:32]}",
+            "isin": isin,
+            "exchange_id": exchange_id,
+            "side": str(request.get("side", "")).strip().lower(),
+            "quantity": request.get("quantity"),
+            "order_type": request.get("order_type", "limit"),
+            "limit_price": self._normalized_order_value(request.get("limit_price")),
+        }
+        return payload, stable_id, request_key
+
+    @staticmethod
+    def _mandate_replay(saved: dict, store: ExecutionStore) -> dict:
+        intent_id = saved.get("intent_id")
+        intent = store.get_intent(intent_id) if isinstance(intent_id, str) else None
+        state = intent.state.value if intent is not None else saved.get("state", "unknown")
+        if state == "reserved":
+            state = "unknown"
+        return {
+            "state": state,
+            "reason": "existing_request_state; reconcile before any retry",
+            "intent_id": intent_id,
+            "client_order_id": saved.get("client_order_id"),
+            "client_request_id": saved.get("client_request_id"),
+            "decision_id": saved.get("decision_id"),
+            "mandate_id": saved.get("mandate_id"),
+            "requested_quantity": saved.get("quantity"),
+            "approved_quantity": intent.qty if intent is not None else 0,
+            "idempotent_replay": True,
+        }
+
+    def request_order(
+        self, *, client_request_id: str | None = None, decision_id: str | None = None,
+        mandate_id: str | None = None, dispatch_check=None, lock_wait_callback=None, **request,
+    ) -> dict:
+        self._assert_operator_session_lease()
+        if dispatch_check is not None and not callable(dispatch_check):
+            raise ValueError("dispatch check must be callable")
+        if lock_wait_callback is not None and not callable(lock_wait_callback):
+            raise ValueError("lock wait callback must be callable")
+
+        def authorization_check():
+            self._assert_operator_session_lease()
+            if store.active_cancellation_for_instrument(
+                str(request.get("isin", "")).upper(), cancel_scope, cancel_mode,
+            ) is not None:
+                raise PermissionError("cancellation_not_confirmed")
+            if dispatch_check is not None:
+                dispatch_check()
+
+        if self.operator_tier == "analyze":
+            raise PermissionError("agent tier does not permit order requests")
+        store = self._decision_store()
+        snapshot = self.broker.snapshot()
+        account_scope = getattr(snapshot, "account_key", None)
+        environment = getattr(snapshot, "account_mode", None)
+        if not isinstance(account_scope, str) or not account_scope or environment not in {"live", "paper"}:
+            raise ValueError("mandate_account_scope_unavailable")
+        if self.operator_client is not None and self.operator_client not in {
+            "claude_code", "codex", "opencode",
+        }:
+            raise PermissionError("operator_client_identity_unavailable")
+        if mandate_id is not None and client_request_id and decision_id:
+            prior = store.get_mandate_request(
+                environment=environment, account_scope=account_scope,
+                mandate_id=mandate_id, operation="order",
+                client_request_id=client_request_id,
+            )
+            if prior is not None:
+                saved_mandate = store.get_agent_mandate(mandate_id)
+                if saved_mandate is None or saved_mandate.account_scope != account_scope:
+                    raise PermissionError("mandate_scope_mismatch")
+                saved_revision = int(prior["mandate_revision"])
+                saved_mandate = saved_mandate.model_copy(update={"revision": saved_revision})
+                payload, _stable_id, _request_key = self._mandate_order_payload(
+                    request=request, mandate=saved_mandate,
+                    client_request_id=client_request_id, decision_id=decision_id,
+                    account_scope=account_scope, environment=environment,
+                )
+                return self._mandate_replay(
+                    store.reserve_mandate_request(
+                        environment=environment, account_scope=account_scope,
+                        mandate_id=mandate_id, operation="order",
+                        client_request_id=client_request_id, payload=payload, notional=0,
+                    ), store,
+                )
+        mandate = self._active_mandate(store, snapshot)
+        if self.operator_client in {"claude_code", "codex", "opencode"} and mandate is None:
+            raise PermissionError("active_mandate_unavailable")
+        if mandate is not None and (
+            mandate_id != mandate.mandate_id or not client_request_id or not decision_id
+        ):
+            raise PermissionError("active_mandate_requires_request_key_and_decision")
+        if mandate_id is not None and mandate is not None and mandate_id != mandate.mandate_id:
+            raise PermissionError("mandate_scope_mismatch")
+        if mandate is not None:
+            payload, stable_id, request_key = self._mandate_order_payload(
+                request=request, mandate=mandate, client_request_id=client_request_id,
+                decision_id=decision_id, account_scope=account_scope, environment=environment,
+            )
+            allowed = {(item.isin, item.exchange_id) for item in mandate.universe}
+            if (payload["isin"], payload["exchange_id"]) not in allowed:
+                raise PermissionError("listing_outside_mandate")
+            if self._effective_tier(mandate) == "analyze":
+                raise PermissionError("agent tier does not permit order requests")
+        elif any(value is not None for value in (client_request_id, decision_id, mandate_id)):
+            raise PermissionError("active_mandate_unavailable")
+
         # A staged or uncertain cancellation freezes replacement orders on the
         # same listing until the broker confirms its terminal state.
-        account_key, mode = self._cancel_scope(self.broker.snapshot())
-        pending_cancel = self._decision_store().active_cancellation_for_instrument(
-            str(request.get("isin", "")).upper(), account_key, mode,
+        cancel_scope, cancel_mode = self._cancel_scope(snapshot)
+        pending_cancel = store.active_cancellation_for_instrument(
+            str(request.get("isin", "")).upper(), cancel_scope, cancel_mode,
         )
         if pending_cancel is not None and pending_cancel.get("state") in {
             "denied", "approval_expired", "cancel_pending", "unknown",
         }:
             self._reconcile_cancel_request(pending_cancel)
-            pending_cancel = self._decision_store().active_cancellation_for_instrument(
-                str(request.get("isin", "")).upper(), account_key, mode,
+            pending_cancel = store.active_cancellation_for_instrument(
+                str(request.get("isin", "")).upper(), cancel_scope, cancel_mode,
             )
         if pending_cancel is not None:
             raise ValueError("cancellation_not_confirmed")
+
         preview = self.preview_order(**request)
-        if not preview["gate"]["ok"]:
-            return {"state": "rejected_by_gate", **preview}
+        authorization_check()
         config, store, audit = self._runtime()
-        # Preview applies evidence once to display the authorized quantity. The
-        # final runner gate receives the original requested quantity so it can
-        # make that same reduction against a fresh snapshot exactly once.
         intent = OrderIntent.model_validate(preview["intent"]).model_copy(
             update={"qty": request.get("quantity")}
         )
+        if mandate is not None:
+            payload, stable_id, request_key = self._mandate_order_payload(
+                request=request, mandate=mandate, client_request_id=client_request_id,
+                decision_id=decision_id, account_scope=account_scope, environment=environment,
+            )
+            notional = float(request["quantity"]) * float(intent.limit_price)
+            reservation = store.reserve_mandate_request(
+                environment=environment, account_scope=account_scope,
+                mandate_id=mandate.mandate_id, operation="order",
+                client_request_id=client_request_id, payload=payload, notional=notional,
+            )
+            if not reservation["created"]:
+                return self._mandate_replay(reservation, store)
+            intent = intent.model_copy(update={
+                "intent_id": stable_id,
+                "client_order_id": payload["client_order_id"],
+                "run_id": stable_id,
+                "mandate_id": mandate.mandate_id,
+                "mandate_revision": mandate.revision,
+                "operator_client": self.operator_client,
+                "client_request_id": client_request_id,
+                "decision_id": decision_id,
+                "origin": "shadow_agent" if account_scope.startswith("shadow:") else "agent",
+            })
+            store.update_mandate_request(request_key, state="reserved", intent_id=stable_id)
+            audit.append("agent_order_reserved", {
+                "mandate_id": mandate.mandate_id, "mandate_revision": mandate.revision,
+                "client": self.operator_client, "client_request_id": client_request_id,
+                "decision_id": decision_id, "isin": intent.instrument_isin,
+                "exchange_id": intent.exchange_id, "requested_quantity": intent.qty,
+                "notional": notional,
+            }, intent_id=stable_id)
+        if not preview["gate"]["ok"]:
+            if mandate is not None:
+                store.update_mandate_request(request_key, state="rejected", intent_id=stable_id)
+            return {
+                "state": "rejected_by_gate", "reason": preview["gate"]["reason"],
+                "requested_quantity": request.get("quantity"), "approved_quantity": 0,
+                "intent_id": intent.intent_id, "mandate_id": mandate.mandate_id if mandate else None,
+                "client_request_id": client_request_id,
+            }
+
         approval = ApprovalPolicy(mode="manual")
         live_receipt = None
-        if intent.mode == "live":
+        effective_tier = self._effective_tier(mandate)
+        if intent.mode == "live" and effective_tier == "live_auto_bounded":
             policy = self._approval_policy_store().current()
-            if policy.allow_live_auto and policy.mode in {"auto", "rules"}:
-                approval = policy
-                manual_required, _reason = needs_approval(
-                    intent, intent.evidence_strength, policy, config.limits,
+            if not policy.allow_live_auto or policy.mode not in {"auto", "rules"}:
+                if mandate is not None:
+                    store.update_mandate_request(request_key, state="rejected", intent_id=intent.intent_id)
+                return {"state": "rejected_by_live_gate", "reason": "live_auto_policy_disabled"}
+            approval = policy
+            manual_required, approval_reason = needs_approval(
+                intent, intent.evidence_strength, policy, config.limits,
+            )
+            if manual_required:
+                if mandate is not None:
+                    store.update_mandate_request(request_key, state="rejected", intent_id=intent.intent_id)
+                return {"state": "rejected_by_live_gate", "reason": approval_reason}
+            try:
+                live_receipt = require_live_authorization(
+                    config,
+                    mode=os.environ.get("TRADINGAGENTS_EXEC_MODE", "paper").strip().lower(),
+                    confirmation=os.environ.get("TRADINGAGENTS_LIVE_CONFIRM", "").strip(),
+                    capabilities=self.broker.capabilities,
+                    evaluation_report=lambda: self._live_evaluation_report(config, store),
+                    kill_switch_active=lambda: store.kill_switch().active,
                 )
-                if not manual_required:
-                    try:
-                        live_receipt = require_live_authorization(
-                            config,
-                            mode=os.environ.get("TRADINGAGENTS_EXEC_MODE", "paper").strip().lower(),
-                            confirmation=os.environ.get("TRADINGAGENTS_LIVE_CONFIRM", "").strip(),
-                            capabilities=self.broker.capabilities,
-                            evaluation_report=lambda: self._live_evaluation_report(config, store),
-                            kill_switch_active=lambda: store.kill_switch().active,
-                        )
-                    except LiveAuthorizationError as exc:
-                        audit.append("live_auto_authorization_denied", {
-                            "reason": exc.code,
-                            "policy_hash": policy.hash(),
-                        }, intent_id=intent.intent_id)
-                        return {
-                            "state": "rejected_by_live_gate",
-                            "reason": exc.code,
-                            "intent_id": intent.intent_id,
-                            "ticker": intent.ticker,
-                            "side": intent.side.value,
-                            "quantity": intent.qty,
-                        }
-                    live_receipt = replace(live_receipt, policy_hash=policy.hash())
-                    audit.append("live_auto_authorized", {
-                        "evaluation_fingerprint": live_receipt.evaluation_fingerprint,
-                        "protection_mode": live_receipt.protection_mode,
-                        "checked_at": live_receipt.checked_at,
-                        "policy_hash": policy.hash(),
-                    }, intent_id=intent.intent_id)
+            except LiveAuthorizationError as exc:
+                if mandate is not None:
+                    store.update_mandate_request(request_key, state="rejected", intent_id=intent.intent_id)
+                audit.append("live_auto_authorization_denied", {
+                    "reason": exc.code, "policy_hash": policy.hash(),
+                    "mandate_id": mandate.mandate_id if mandate else None,
+                    "client": self.operator_client,
+                }, intent_id=intent.intent_id)
+                return {
+                    "state": "rejected_by_live_gate", "reason": exc.code,
+                    "intent_id": intent.intent_id, "ticker": intent.ticker,
+                    "side": intent.side.value, "quantity": intent.qty,
+                }
+            live_receipt = replace(live_receipt, policy_hash=policy.hash())
+            audit.append("live_auto_authorized", {
+                "evaluation_fingerprint": live_receipt.evaluation_fingerprint,
+                "protection_mode": live_receipt.protection_mode,
+                "checked_at": live_receipt.checked_at,
+                "policy_hash": policy.hash(),
+                "mandate_id": mandate.mandate_id if mandate else None,
+                "client": self.operator_client,
+            }, intent_id=intent.intent_id)
+
+        try:
+            self._assert_operator_session_lease()
+        except PermissionError:
+            if mandate is not None:
+                store.update_mandate_request(
+                    request_key, state="rejected", intent_id=intent.intent_id,
+                )
+            raise
+
         from tradingagents.execution.runner import submit_prepared_intent
 
-        outcome = submit_prepared_intent(
-            intent, config, self.broker, store, audit,
-            approval=approval, live_enabled=True, live_authorization=live_receipt,
-        )
+        try:
+            outcome = submit_prepared_intent(
+                intent, config, self.broker, store, audit,
+                approval=approval, live_enabled=(intent.mode == "live"), live_authorization=live_receipt,
+                authorization_check=authorization_check,
+                lock_wait_callback=lock_wait_callback,
+            )
+        except Exception as exc:
+            if mandate is not None:
+                state = (
+                    "rejected" if isinstance(exc, PermissionError)
+                    and str(exc) in {
+                        "operator_session_lease_lost", "fast_loop_activation_stale",
+                        "cancellation_not_confirmed",
+                    } else "unknown"
+                )
+                store.update_mandate_request(request_key, state=state, intent_id=intent.intent_id)
+            raise
+        state = outcome.state.value if outcome.state is not None else "unknown"
+        if mandate is not None:
+            stored_state = {
+                "pending_approval": "pending_approval",
+                "submitted": "submitted",
+                "unknown": "unknown",
+                "rejected_by_gate": "rejected",
+                "failed": "rejected",
+            }.get(state, "unknown")
+            store.update_mandate_request(
+                request_key, state=stored_state,
+                intent_id=outcome.intent.intent_id if outcome.intent else intent.intent_id,
+            )
+            audit.append("agent_order_result", {
+                "mandate_id": mandate.mandate_id,
+                "mandate_revision": mandate.revision,
+                "client": self.operator_client,
+                "client_request_id": client_request_id,
+                "decision_id": decision_id,
+                "state": state,
+                "reason": outcome.reason,
+                "verified_order_id": None,
+            }, intent_id=intent.intent_id)
         return {
-            "state": outcome.state.value if outcome.state is not None else "unknown",
+            "state": state,
             "reason": outcome.reason,
             "intent_id": outcome.intent.intent_id if outcome.intent else intent.intent_id,
             "client_order_id": outcome.intent.client_order_id if outcome.intent else intent.client_order_id,
             "ticker": intent.ticker,
             "side": intent.side.value,
+            "requested_quantity": request.get("quantity"),
+            "approved_quantity": outcome.intent.qty if outcome.intent else 0,
             "quantity": outcome.intent.qty if outcome.intent else intent.qty,
             "order_type": intent.order_type,
             "price_bound": intent.limit_price,
             "reference_price": intent.reference_price,
+            "mandate_id": mandate.mandate_id if mandate else None,
+            "client": self.operator_client,
+            "client_request_id": client_request_id,
+            "decision_id": decision_id,
             "approval": (
                 "live_auto_authorized; the final order gate rechecks risk and current broker state."
                 if live_receipt is not None
-                else "Use `tradingagents exec queue approve <intent_id>`; the daemon rechecks risk before sending."
+                else ("Use `tradingagents exec shadow approve <intent_id>`; shadow dispatch rechecks risk."
+                      if account_scope.startswith("shadow:") else
+                      "Use `tradingagents exec queue approve <intent_id>`; the daemon rechecks risk before sending.")
             ),
         }

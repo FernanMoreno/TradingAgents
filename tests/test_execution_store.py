@@ -66,6 +66,35 @@ def test_expired_lease_can_be_taken(store):
 
 
 @pytest.mark.unit
+def test_review_event_acknowledgement_columns_migrate_existing_database(tmp_path):
+    path = tmp_path / "legacy-state.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE review_events (account_key TEXT NOT NULL, mode TEXT NOT NULL, "
+        "event_id TEXT NOT NULL, isin TEXT NOT NULL, exchange_id TEXT NOT NULL, "
+        "reason TEXT NOT NULL, observed_at REAL NOT NULL, expires_at REAL NOT NULL, "
+        "body TEXT NOT NULL, PRIMARY KEY(account_key, mode, event_id))"
+    )
+    conn.execute(
+        "INSERT INTO review_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("acct", "live", "legacy-event", "DE0007164600", "LSX", "review", 10, 100,
+         '{"event_id":"legacy-event","account_scope":"acct","isin":"DE0007164600",'
+         '"exchange_id":"LSX","reason":"review","observed_at":"1970-01-01T00:00:10Z",'
+         '"expires_at":"1970-01-01T00:01:40Z"}'),
+    )
+    conn.commit()
+    conn.close()
+
+    migrated = ExecutionStore(path)
+
+    assert migrated.list_review_events("acct", "live", now=20) == [{
+        "event_id": "legacy-event", "account_scope": "acct", "isin": "DE0007164600",
+        "exchange_id": "LSX", "reason": "review",
+        "observed_at": "1970-01-01T00:00:10Z", "expires_at": "1970-01-01T00:01:40Z",
+    }]
+
+
+@pytest.mark.unit
 def test_orders_counted_per_execution_date(store):
     store.insert_intent(_intent(execution_date="2026-09-25"))
     store.transition("i1", IntentState.PROPOSED, IntentState.SUBMITTED)

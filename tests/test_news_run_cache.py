@@ -8,8 +8,6 @@ import pytest
 
 import tradingagents.dataflows.stockstats_utils as su
 from tradingagents.dataflows import sec_edgar, yfinance_news
-from tradingagents.evidence.models import NewsItem
-from tradingagents.evidence.quarantine import ExtractedItem, ExtractionBatch, QuarantineExtractor
 
 
 def _article(title, day):
@@ -86,61 +84,6 @@ def test_edgar_json_is_read_once_per_run(tmp_path, monkeypatch):
         for _ in range(3):
             assert sec_edgar._cached_json("https://x", "a.json") == {"ok": 1}
     assert len(reads) == 1 and len(fetches) == 1
-
-
-# --- quarantine extraction ------------------------------------------------------------------
-
-
-class _LLM:
-    model_name = "fake-model"
-
-    def __init__(self):
-        self.calls = 0
-
-    def with_structured_output(self, schema):
-        outer = self
-
-        class Runnable:
-            def invoke(self, prompt):
-                outer.calls += 1
-                return ExtractionBatch(items=[ExtractedItem(index=0, relevant=True, event_type="earnings",
-                                                            direction="positive", magnitude="high")])
-        return Runnable()
-
-
-def _items(title="Apple beats"):
-    return [NewsItem(title=title, publisher="Reuters", link="https://www.reuters.com/a")]
-
-
-@pytest.mark.unit
-def test_same_items_are_extracted_once_across_extractor_instances():
-    llm = _LLM()
-    with su.ohlcv_scope():
-        a = QuarantineExtractor(llm).extract("AAPL", _items())
-        b = QuarantineExtractor(llm).extract("AAPL", _items())
-        QuarantineExtractor(llm).extract("AAPL", _items("Apple misses"))
-    assert llm.calls == 2 and a == b and a[0]
-
-
-@pytest.mark.unit
-def test_failed_extraction_is_not_reused():
-    class Flaky(_LLM):
-        def with_structured_output(self, schema):
-            outer = self
-
-            class Runnable:
-                def invoke(self, prompt):
-                    outer.calls += 1
-                    if outer.calls == 1:
-                        raise RuntimeError("provider down")
-                    return ExtractionBatch(items=[])
-            return Runnable()
-
-    llm = Flaky()
-    with su.ohlcv_scope():
-        assert QuarantineExtractor(llm).extract("AAPL", _items()) == ([], True)
-        assert QuarantineExtractor(llm).extract("AAPL", _items()) == ([], False)
-    assert llm.calls == 2
 
 
 # --- run_memo -----------------------------------------------------------------------------------

@@ -68,7 +68,9 @@ def needs_approval(intent: OrderIntent, evidence_strength: str | None, policy: A
             if (policy.require_on_weak_evidence and intent.side == OrderSide.BUY
                     and evidence_strength != "strong"):
                 return True, "weak_evidence"
-            if intent.vote_agreement is not None and intent.vote_agreement < policy.min_auto_agreement:
+            if policy.min_auto_agreement > 0 and (
+                    intent.vote_agreement is None
+                    or intent.vote_agreement < policy.min_auto_agreement):
                 return True, "weak_consensus"
         return False, "auto_mode"
     notional = intent.qty * intent.limit_price
@@ -79,7 +81,9 @@ def needs_approval(intent: OrderIntent, evidence_strength: str | None, policy: A
     if (policy.require_on_weak_evidence and intent.side == OrderSide.BUY
             and evidence_strength != "strong"):
         return True, "weak_evidence"
-    if intent.vote_agreement is not None and intent.vote_agreement < policy.min_auto_agreement:
+    if policy.min_auto_agreement > 0 and (
+            intent.vote_agreement is None
+            or intent.vote_agreement < policy.min_auto_agreement):
         return True, "weak_consensus"
     return False, "within_rules"
 

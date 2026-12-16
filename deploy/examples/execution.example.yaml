@@ -10,10 +10,59 @@ limits:
   max_orders_per_day: <integer>
   price_band_pct: <limit price distance from the reference price, % (max 20)>
   max_consecutive_failures: <broker/model failures before safe mode>
+  # Hard brake on new buys, required when go_live is set (optional otherwise):
+  # buys stop once equity is this % below its highest recorded value. Sells stay
+  # allowed. The halt persists after a recovery until `tradingagents exec drawdown
+  # reset`. Deposits and withdrawals count as profit or loss: run the reset after one.
+  max_drawdown_pct: <drawdown from the equity peak that halts new buys, % (e.g. 10)>
+  # Optional cap on capital in one group of `groups` below, as % of allocated
+  # capital. A buy is cut to the room left, or rejected (group_limit). Open buys
+  # count before they fill. Required when go_live is set and groups are declared.
+  # max_group_pct: <e.g. 30>
+  # Optional (spec 045): cap one buy at this % of the instrument's average daily
+  # volume over adv_window_days completed sessions (default 20). A buy is cut to the
+  # allowance, rejected (adv_limit) when it is below one share, or rejected
+  # (liquidity_data_unavailable) when volume data is missing or stale. Sells are never
+  # limited. Volume comes from Yahoo and may be primary-venue only or in other units
+  # on some listings, so treat the percentage as approximate.
+  # max_adv_participation_pct: <e.g. 5>
+  # adv_window_days: 20
 
 # Use the data symbols shown by `tradingagents traderepublic watchlists`.
 # Live orders require a listing currency that matches the account cash currency.
 universe: [<FAVORITE_DATA_SYMBOL>, <FAVORITE_DATA_SYMBOL>]
+
+# Optional (spec 044): tickers that move together share one cap, limits.max_group_pct.
+# You declare the groups; nothing here measures correlation, so a wrong grouping
+# gives false comfort. A ticker can be in one group only and must be in `universe`.
+# groups:
+#   tech: [<SYMBOL>, <SYMBOL>]
+
+# Optional (spec 046): keep new buys away from a scheduled earnings release. A buy whose
+# next release is within days_before days (or whose last release was within days_after)
+# is rejected (earnings_blackout) or, with action: reduce, cut to `fraction`. Sells are
+# never affected. `dates` are YOUR confirmed release dates. use_yahoo adds Yahoo dates,
+# which are projections until close to the release, so only dates within days_before
+# count. A missing date does NOT block: the gate audit shows earnings_date_unknown, and
+# a missing date is not a clear signal. Check Yahoo coverage of your universe first.
+# earnings_blackout:
+#   days_before: 3
+#   days_after: 0
+#   action: block        # or reduce
+#   fraction: 0.5
+#   use_yahoo: false
+#   dates:
+#     <SYMBOL>: [2027-01-28]
+
+# Optional (spec 047): `exec exposure` prints capital per instrument currency (read-only).
+# With limits.max_currency_pct set, a buy is cut to the room left in its currency, or
+# rejected (currency_limit); the account's own currency is never capped. Currencies come
+# from the broker for held positions and open orders. The broker does not report a ticker
+# you do not hold yet, so `currencies` is a fallback for those; the broker value wins.
+# A ticker with no currency from either source rejects the buy (risk_data_incomplete).
+# currencies:
+#   <SYMBOL>: USD
+# limits.max_currency_pct: <e.g. 60>
 
 # table: size from rating_weights. llm_clipped: the Trader's "N%" sizing may
 # shrink the order, never grow it past the table.
@@ -26,10 +75,6 @@ rating_weights:
   Overweight: <0-1>
   Underweight: <0-1>
 
-# Tickers analyzed at once (1-8). The risk gate and order sending always run one
-# at a time. Keep 1 until an LLM rate limiter exists: a provider 429 aborts a ticker.
-concurrency: 1
-
 # Paper-period thresholds that must pass before live can start. Without this
 # section live stays refused. Values approved by the operator on 2026-09-29.
 go_live:
@@ -39,11 +84,18 @@ go_live:
   max_drawdown_pct: 10          # 5 x the daily-loss limit (2 %)
   min_avg_excess_return_pct: 0
   max_inconsistency_pct: 20
+  # Spec 039 (all optional). The hit-rate and excess-return thresholds above are
+  # judged on the LOWER bound of this confidence interval, so 40 decisions at a
+  # 55 % hit rate do not pass a 55 % criterion.
+  # confidence_level: 0.90          # default 0.90
+  # min_evaluated_20d: 40           # evaluable 20-day outcomes; default min_decisions
+  # entry_basis: next_open          # next_open (default) | decision_close (optimistic)
 
-# Independent analyses per ticker; an order needs a strict majority of the
-# completed runs (at least vote_quorum). Multiplies token use by vote_runs.
-vote_runs: 3
-vote_quorum: 2
+# Optional. Round-trip commission + spread + slippage in basis points, subtracted
+# from every decision's return before it counts as a hit. Without it the report
+# says "costs not modeled".
+# evaluation_costs:
+#   round_trip_bps: 20
 
 # Post-fill protection: begin in paper; simple GTC entry then standalone stops.
 # A fill can precede its stop; audit/evaluation record the protection gap.
@@ -73,15 +125,6 @@ evidence:
   volume_ratio: 1.5          # min volume vs its 20-day average
   lookback_days: 7
 
-# Time and quota budget per run (all optional).
-budget:
-  deadline_minutes_before_close: 45
-  failure_rate_threshold: 0.3
-  failure_window_minutes: 60
-  # Set an explicit cap before enabling event reanalysis below.
-  # max_analyses_per_day: 27
-  default_ticker_minutes: 30
-
 # Optional deterministic account watch for exec daemon. When enabled, checks
 # run only during regular market hours and make no LLM calls. Begin in paper.
 # block also notifies; close sends only the whole held quantity through the
@@ -94,11 +137,10 @@ watch:
   max_quote_age_seconds: 30
   provider_timeout_seconds: 10
   failure_notification_threshold: 3
-  event_reanalysis:
+  review_events:
     enabled: false
     gap_threshold_pct: 4
     cooldown_hours: 4
-    max_triggered_reanalyses_per_day: 3
   # Optional market-wide buy blocks; fresh SPY/VIX marks are required to clear.
   # spy_drop_pct: 2
   # vix_high: 30

@@ -65,12 +65,18 @@ class TelegramClient:
 def pending_message(intent: OrderIntent, reason: str) -> tuple[str, dict]:
     """Human-readable order summary plus approve/reject buttons."""
     notional = intent.qty * intent.limit_price
+    currency = intent.instrument_currency or "currency unknown"
     text = (
         f"Order waiting for approval ({intent.mode.upper()})\n"
         f"{intent.ticker}: {intent.side.value.upper()} {intent.qty} @ limit {intent.limit_price:.2f}"
-        f" (~{notional:,.0f} USD)\n"
+        f" (~{notional:,.2f} {currency})\n"
         f"Rating: {intent.rating} · evidence: {intent.evidence_strength or 'not assessed'}\n"
         + (f"Vote: {intent.vote_summary}\n" if intent.vote_summary else "")
+        + (f"Mandate: {intent.mandate_id} rev {intent.mandate_revision}\n"
+           if intent.mandate_id else "")
+        + (f"Client/request/decision: {intent.operator_client or '-'} / "
+           f"{intent.client_request_id or '-'} / {intent.decision_id or '-'}\n"
+           if intent.mandate_id or intent.client_request_id or intent.decision_id else "")
         + f"Why approval: {reason}\n"
         f"Intent: {intent.intent_id}"
     )

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import os
+import uuid
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, StrictInt
 
 from tradingagents.evaluation.decision_context import DecisionRecordInput
+from tradingagents.mcp_errors import PUBLIC_ERRORS, McpServiceError
 
 CandleRange = Literal["1d", "5d", "1m", "3m", "1y", "5y", "max"]
 SearchAssetType = Literal["stock", "fund", "derivative", "crypto", "bond"]
@@ -55,14 +59,37 @@ def create_server(
     server_name: str = "tradingagents-traderepublic",
     simulated: bool = False,
     blind: bool = False,
+    shadow: bool = False,
+    operator_tier: str | None = None,
+    operator_client: str | None = None,
 ):
     FastMCP, ToolError, ToolAnnotations = _mcp_api()
     from tradingagents.dataflows.traderepublic_market_data import SUPPORTED_INDICATORS
+    from tradingagents.evaluation.operator_manifest import load_operator_manifest
 
     if blind and not simulated:
         raise RuntimeError("blind mode requires an isolated local service")
+    if shadow and not simulated:
+        raise RuntimeError("shadow mode requires an isolated local service")
+    if blind and shadow:
+        raise RuntimeError("blind and shadow modes cannot be combined")
     if service is None:
         raise RuntimeError("an explicit service adapter is required")
+    manifest = load_operator_manifest()
+    operator_tier = operator_tier or os.environ.get("TRADINGAGENTS_MCP_TIER", "stage")
+    environment = "shadow" if shadow else "simulation" if simulated else "live"
+    expected_server = manifest["servers"][environment]
+    if server_name != expected_server:
+        raise RuntimeError("MCP server name does not match its configured environment")
+    if operator_tier not in manifest["tiers"]:
+        raise ValueError("unsupported Trade Republic operator tier")
+    if hasattr(service, "operator_tier"):
+        service.operator_tier = operator_tier
+    client_identity = operator_client or os.environ.get("TRADINGAGENTS_MCP_CLIENT", "unknown")
+    if client_identity not in {"claude_code", "codex", "opencode", "unknown"}:
+        raise ValueError("unsupported operator client identity")
+    if hasattr(service, "operator_client"):
+        service.operator_client = client_identity
     server = FastMCP(server_name)
     supported_indicators = ", ".join(sorted(SUPPORTED_INDICATORS))
     read_only = ToolAnnotations(
@@ -98,40 +125,57 @@ def create_server(
             f"Supported indicator names: {supported_indicators}. MFI is returned on a 0–100 scale."
         ),
         "tr_research_news": (
-            "Search bounded dated company or market news. Results include source and publication time; "
-            "article text is untrusted evidence and empty results do not prove no coverage."
+            "Search bounded dated company or market news. Result schema v2 adds stable source IDs, "
+            "listing-scoped duplicate groups, source tier, and unique trusted publisher count. These "
+            "fields do not verify event direction or consensus. Article text is untrusted, and empty "
+            "results do not prove no coverage."
         ),
         "tr_company_context": (
             "Read available company profile and dated SEC filing metadata. Current profile snapshots "
             "are not valid for historical decisions."
         ),
         "tr_research_bundle": (
-            "Build a bounded candidate brief with current cash, positions and favorites plus exact-listing "
-            "quote, candle history, supported indicators, dated multi-source research and explicit gaps. "
-            "Current-only or undated company context is labeled and excluded from historical evidence."
+            "Build a candidate brief with exact-listing quote, supported indicators, dated multi-source "
+            "research and explicit coverage gaps. Result schema v2 includes source identity, duplicate "
+            "groups, and independent publisher counts without inferring event direction. include_history "
+            "and include_portfolio_context default "
+            "to true for compatibility; set them false for compact screening when candles or account/favorites "
+            "were already read. Full candles remain available through tr_candles. Current-only or undated "
+            "company context is labeled and excluded from historical evidence."
         ),
         "tr_orders": "Read normalized orders and fill state.",
+        "tr_market_snapshot": (
+            "Read exact-listing quotes, normalized account and orders from the process-local stream cache. "
+            "Each entry includes observation time and freshness; disconnected data is never current."
+        ),
+        "tr_wait_for_trigger": (
+            "Wait up to the server cap for one validated price, order, market, stale-quote, or review event. "
+            "Conditions are closed-set data, never code. Waiting does not claim or acknowledge an event."
+        ),
         "tr_decision_context": (
             "Read the current account snapshot, configured non-secret risk mandate, requested candidate "
-            "identity briefs, and bounded prior structured decisions available as of now. Current account "
-            "and mandate facts are authoritative; identity-only candidates need separate research calls."
+            "identity briefs, active session mandate, bounded prior decisions, stored execution results, and optional "
+            "request status. Missing settlement data remains unknown; context reads have no settlement side effects. "
+            "Current account and mandate facts are authoritative; identity-only candidates need separate research calls."
         ),
         "tr_record_decision": (
             "Append one bounded structured decision assertion to the account journal. "
             "Use only fields in the declared input schema. thesis_summary must be non-empty and is limited "
             "to 4,000 characters; keep it concise. Include only evidence_refs with a non-empty fingerprint "
-            "returned by an MCP result; otherwise use an empty list. Keep each invalidation condition to "
-            "300 characters. The server supplies timestamps and provenance; this cannot change order "
-            "authority or risk limits."
+            "returned by an MCP result; otherwise use an empty list. Put reviewed event IDs from "
+            "tr_wait_for_trigger in review_event_ids; the server acknowledges them atomically with "
+            "this decision. Keep each invalidation condition to 300 characters. The server supplies "
+            "timestamps and provenance; this cannot change order authority or risk limits."
         ),
         "tr_preview_order": (
             "Preview a supported order and current risk checks; it never sends an order. "
             "Quantity must be a positive whole number of instrument units; fractional quantities are unsupported."
         ),
         "tr_request_order": (
-            "Request an exact order. By default it enters the owner-approval queue. If the account policy "
-            "sets allow_live_auto=true, it may dispatch only when every live authorization and final risk "
-            "gate passes."
+            "Request an exact order. An active mandate requires mandate_id, decision_id, and client_request_id; "
+            "same-key retries return saved status, and changed terms are refused. Tier stage always queues "
+            "for owner approval. live_auto_bounded needs the owner mandate, allow_live_auto policy, "
+            "live authorization, and final gate."
             if not simulated or blind
             else (
                 "Create an order in the local in-memory account; fills and balances are synthetic. "
@@ -139,24 +183,52 @@ def create_server(
             )
         ),
         "tr_request_cancel_order": (
-            "Request cancellation of one exact open order. Live cancellation waits for owner approval; "
-            "the service rechecks broker status and will not replace the order until cancellation is confirmed."
+            "Request cancellation of one exact open order. An operator client requires active mandate_id, "
+            "decision_id, and client_request_id; same-key retries return saved status. Cancellation waits "
+            "for owner approval, and replacement stays blocked until broker cancellation is confirmed."
         ),
     }
     descriptions["tr_request_order"] += (
         " Quantity must be a positive whole number of instrument units; fractional quantities are unsupported."
     )
-    if simulated and not blind:
+    if shadow:
+        descriptions = {
+            name: f"SHADOW ENVIRONMENT. {description}"
+            for name, description in descriptions.items()
+        }
+    elif simulated and not blind:
         descriptions = {
             name: f"SIMULATION ONLY. {description}" for name, description in descriptions.items()
         }
 
     async def safe_call(function, *args, **kwargs):
         try:
-            return await asyncio.to_thread(function, *args, **kwargs)
+            if inspect.iscoroutinefunction(function):
+                return await function(*args, **kwargs)
+            result = await asyncio.to_thread(function, *args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
         except Exception as exc:
-            # Never return raw venue payloads, response bodies, or session data.
-            raise ToolError(f"traderepublic_operation_failed:{type(exc).__name__}") from None
+            from tradingagents.execution.broker.port import BrokerUnknownResult
+
+            if isinstance(exc, McpServiceError):
+                public_error = exc.public_error
+            elif isinstance(exc, BrokerUnknownResult):
+                public_error = PUBLIC_ERRORS["submission_unknown"]
+            elif isinstance(exc, (ConnectionError, EOFError)):
+                public_error = PUBLIC_ERRORS["disconnected"]
+            elif isinstance(exc, TimeoutError):
+                public_error = PUBLIC_ERRORS["resource_contention"]
+            elif isinstance(exc, PermissionError):
+                public_error = PUBLIC_ERRORS["policy_refusal"]
+            elif isinstance(exc, ValueError):
+                public_error = PUBLIC_ERRORS["unavailable_input"]
+            else:
+                public_error = PUBLIC_ERRORS["internal_error"]
+            correlation_id = uuid.uuid4().hex
+            # Raw exception text may contain broker data or secrets. Keep it local.
+            raise ToolError(
+                f"tr_error:v1:{public_error.code}:{correlation_id}:{public_error.recovery}"
+            ) from None
 
     @server.tool(
         name="tr_account_snapshot",
@@ -300,6 +372,8 @@ def create_server(
         news_end_date: str | None = None,
         news_limit: int = 10,
         company_lookback_days: int = 365,
+        include_history: bool = True,
+        include_portfolio_context: bool = True,
     ) -> dict[str, Any]:
         """Join current account/favorites context with one exact candidate's research."""
         return await safe_call(
@@ -313,6 +387,8 @@ def create_server(
             news_end_date=news_end_date,
             news_limit=news_limit,
             company_lookback_days=company_lookback_days,
+            include_history=include_history,
+            include_portfolio_context=include_portfolio_context,
         )
 
     @server.tool(
@@ -321,9 +397,18 @@ def create_server(
         annotations=read_only,
         structured_output=True,
     )
-    async def tr_decision_context(candidate_isins: list[str] | None = None) -> dict[str, Any]:
+    async def tr_decision_context(
+        candidate_isins: list[str] | None = None,
+        client_request_id: str | None = None,
+        mandate_id: str | None = None,
+    ) -> dict[str, Any]:
         """Read current account truth and bounded relevant structured decision memory."""
-        return await safe_call(service.decision_context, candidate_isins=candidate_isins)
+        return await safe_call(
+            service.decision_context,
+            candidate_isins=candidate_isins,
+            client_request_id=client_request_id,
+            mandate_id=mandate_id,
+        )
 
     @server.tool(
         name="tr_record_decision",
@@ -344,6 +429,30 @@ def create_server(
     async def tr_orders(include_terminated: bool = False) -> list[dict[str, Any]]:
         """Read normalized orders and fill state."""
         return await safe_call(service.orders, include_terminated=include_terminated)
+
+    @server.tool(
+        name="tr_market_snapshot",
+        description=descriptions["tr_market_snapshot"],
+        annotations=read_only,
+        structured_output=True,
+    )
+    async def tr_market_snapshot(
+        listings: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Read one bounded snapshot from the current process's stream cache."""
+        return await safe_call(service.market_snapshot, listings)
+
+    @server.tool(
+        name="tr_wait_for_trigger",
+        description=descriptions["tr_wait_for_trigger"],
+        annotations=read_only,
+        structured_output=True,
+    )
+    async def tr_wait_for_trigger(
+        conditions: list[dict[str, Any]], timeout_seconds: float = 20,
+    ) -> dict[str, Any]:
+        """Wait for a bounded, closed-set stream condition without consuming it."""
+        return await safe_call(service.wait_for_trigger, conditions, timeout_seconds)
 
     @server.tool(
         name="tr_preview_order",
@@ -383,6 +492,9 @@ def create_server(
         order_type: Literal["market", "limit"] = "limit",
         limit_price: float | None = None,
         exchange_id: str | None = None,
+        client_request_id: str | None = None,
+        decision_id: str | None = None,
+        mandate_id: str | None = None,
     ) -> dict[str, Any]:
         """Stage an exact order in the local manual-approval queue; does not dispatch to the broker."""
         return await safe_call(
@@ -393,6 +505,9 @@ def create_server(
             quantity=quantity,
             order_type=order_type,
             limit_price=limit_price,
+            client_request_id=client_request_id,
+            decision_id=decision_id,
+            mandate_id=mandate_id,
         )
 
     @server.tool(
@@ -401,8 +516,22 @@ def create_server(
         annotations=local_write,
         structured_output=True,
     )
-    async def tr_request_cancel_order(order_id: str) -> dict[str, Any]:
+    async def tr_request_cancel_order(
+        order_id: str,
+        client_request_id: str | None = None,
+        decision_id: str | None = None,
+        mandate_id: str | None = None,
+    ) -> dict[str, Any]:
         """Request cancellation of one exact order; live execution requires owner approval."""
-        return await safe_call(service.request_cancel_order, order_id)
+        return await safe_call(
+            service.request_cancel_order, order_id,
+            client_request_id=client_request_id,
+            decision_id=decision_id,
+            mandate_id=mandate_id,
+        )
 
+    allowed_tools = set(manifest["tiers"][operator_tier])
+    for tool_name in manifest["tools"]:
+        if tool_name not in allowed_tools:
+            server.remove_tool(tool_name)
     return server

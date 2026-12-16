@@ -41,7 +41,9 @@ Allow the live Trade Republic adapter to load an authenticated session from the 
 - Simulation aliases and their scenario configuration are not changed.
 - Parse current cash and available-cash arrays without conflating balances; pair rows by currency/account and reject ambiguity.
 - Flatten current portfolio category positions; retain unavailable market values as incomplete so the existing live risk gates fail closed.
+- Keep `averageBuyIn` unavailable when its currency cannot be established from the position or consistent instrument metadata. Use `notionalCurrency` only when listing metadata is absent or complete and consistent; never infer it from conflicting or incomplete listings.
 - Accept nested or flattened dotted instrument fields in watchlists.
+- Forward `TRADINGAGENTS_TR_SESSION_FILE` through the MCP launcher's explicit environment allowlist so file-backed sessions survive the process boundary.
 - Dispatch every synchronous service method registered as a live/simulation MCP tool through `asyncio.to_thread`; preserve the simulator's service-level lock and the existing sanitized error boundary.
 - Do not mark a restored session fresh based on client-construction time. Revalidate it through the existing web-session refresh before its first authenticated operation in each newly constructed client.
 
@@ -55,7 +57,7 @@ Allow the live Trade Republic adapter to load an authenticated session from the 
 
 ## Validation Strategy
 
-Run focused session, broker, provider, and MCP tests covering file-store-without-phone, current cash/portfolio/watchlist payloads, fail-closed ambiguity, worker-thread dispatch, and restored-session refresh. Run the existing Trade Republic MCP tests, the full applicable test suite, Ruff, Import Linter, and `project-composition-check`. Inspect global MCP configuration diffs and confirm simulation entries are unchanged. After CLI authentication completes, make read-only account and favorites calls through a fresh MCP server while suppressing balances, account identifiers, and session details in verification output; ask the user to reload already-running MCP hosts if their process does not refresh.
+Run focused session, broker, provider, and MCP tests covering file-store-without-phone, current cash/portfolio/watchlist payloads, unavailable average-price currency, fail-closed ambiguity, worker-thread dispatch, and restored-session refresh. Run the existing Trade Republic MCP tests, the full applicable test suite, Ruff, Import Linter, and `project-composition-check`. Inspect MCP configuration diffs and confirm simulation entries are unchanged. After CLI authentication completes, make read-only account and favorites calls through a fresh MCP server while suppressing balances, account identifiers, and session details in verification output; ask the user to reload already-running MCP hosts if their process does not refresh.
 
 ## Risks
 

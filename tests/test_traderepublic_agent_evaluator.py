@@ -17,6 +17,20 @@ from tradingagents.simulation import SimulationError
 _ISIN = "ZZ0000000008"
 
 
+def _patch_runner_stream(monkeypatch, module, fake_run):
+    from tradingagents.evaluation.process_stream import JsonlProcessOutcome
+
+    def stream(command, *, on_line, timeout_seconds, **kwargs):
+        completed = fake_run(
+            command, text=True, capture_output=True, timeout=timeout_seconds, check=False, **kwargs
+        )
+        for line in completed.stdout.splitlines(keepends=True):
+            on_line(line)
+        return JsonlProcessOutcome(completed.returncode, 0.01)
+
+    monkeypatch.setattr(module, "stream_jsonl_process", stream)
+
+
 def _scenario(tmp_path: Path):
     (tmp_path / "candles.csv").write_text(
         "timestamp,open,high,low,close,volume\n"
@@ -69,7 +83,7 @@ class OneBuyRunner:
                 order_type="market",
             )
             assert order["state"] == "open"
-            tool_calls = [{"name": "mcp__trade_republic__tr_request_order", "input": {}}]
+            tool_calls = [{"name": "mcp__tradingagents-traderepublic-simulation__tr_request_order", "input": {}}]
         else:
             assert account["positions"][0]["quantity"] == "10"
             assert float(account["available_cash"]["amount"]) < 900
@@ -126,6 +140,44 @@ def test_agent_evaluation_advances_time_carries_portfolio_and_fills_next_candle(
     assert report["cost_model"]["taxes"]["modeled"] is False
 
 
+def test_evaluator_emits_ordered_safe_progress_and_staged_research_prompt(tmp_path):
+    events = []
+    prompts = []
+
+    class PromptRunner:
+        def run(self, prompt, *, progress_callback=None, **_kwargs):
+            prompts.append(prompt)
+            progress_callback({
+                "type": "tool_completed", "tool": "mcp__tradingagents-traderepublic-simulation__tr_quote",
+                "status": "completed", "tool_count": 1, "duration_seconds": 0.2,
+                "result": "PRIVATE RESULT",
+            })
+            progress_callback({
+                "type": "tool_completed", "tool": "unexpected", "status": "completed",
+                "tool_count": 2, "result": "PRIVATE RESULT",
+            })
+            return {"response": "Mantener.", "cost_usd": 0.01, "cost_reported": True}
+
+    run_agent_evaluation(
+        _scenario(tmp_path), runner=PromptRunner(), output_root=tmp_path / "runs",
+        run_id="progress-events", max_steps=2, every_n_bars=1, warmup_bars=0,
+        max_budget_usd=1.0, progress_callback=events.append,
+    )
+
+    assert [event["type"] for event in events] == [
+        "review_started", "tool_completed", "review_completed",
+        "review_started", "tool_completed", "review_completed",
+    ]
+    assert [event["review_index"] for event in events] == [1, 1, 1, 2, 2, 2]
+    assert all("response" not in event and "tool_result" not in event for event in events)
+    assert all("result" not in event for event in events)
+    assert "PRIVATE RESULT" not in repr(events)
+    assert len(prompts) == 2
+    assert all("include_history=false" in prompt for prompt in prompts)
+    assert all("include_portfolio_context=false" in prompt for prompt in prompts)
+    assert all("hasta cinco" in prompt.casefold() for prompt in prompts)
+
+
 def test_claude_runner_only_configures_the_blind_mcp_and_no_builtin_tools(tmp_path, monkeypatch):
     import tradingagents.evaluation.claude_code_runner as claude_runner
 
@@ -140,7 +192,11 @@ def test_claude_runner_only_configures_the_blind_mcp_and_no_builtin_tools(tmp_pa
             json.dumps({"type": "system", "subtype": "init", "model": "claude-sonnet-4-5-20250929"}),
             json.dumps({"type": "assistant", "message": {"content": [{
                 "type": "tool_use", "id": "tool-1",
-                "name": "mcp__trade_republic__tr_quote", "input": {"isin": _ISIN},
+                "name": "mcp__tradingagents-traderepublic-simulation__tr_quote", "input": {"isin": _ISIN},
+            }]}}),
+            json.dumps({"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": "tool-1",
+                "content": "PRIVATE TOOL RESULT",
             }]}}),
             json.dumps({"type": "result", "result": "Hold with reasoned evidence.",
                         "total_cost_usd": 0.1}),
@@ -148,14 +204,16 @@ def test_claude_runner_only_configures_the_blind_mcp_and_no_builtin_tools(tmp_pa
         return CompletedProcess(command, 0, "\n".join(stream), "")
 
     monkeypatch.setattr(claude_runner.shutil, "which", lambda _name: "/usr/bin/claude")
-    monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
+    _patch_runner_stream(monkeypatch, claude_runner, fake_run)
     monkeypatch.setenv("TRADINGAGENTS_TR_SESSION_FILE", "/secret/session.json")
+    progress = []
     result = ClaudeCodeRunner().run(
         "Review the account.", scenario_path=tmp_path / "scenario.json",
         as_of="2026-01-07T00:00:00Z", portfolio_state={"cash": "1000"},
         order_log_path=tmp_path / "orders.json",
         decision_journal_path=tmp_path / "decision-journal.json", workdir=tmp_path / "step",
         model="sonnet", effort="medium", max_budget_usd=1.0,
+        progress_callback=progress.append,
     )
 
     command = calls["command"]
@@ -163,19 +221,32 @@ def test_claude_runner_only_configures_the_blind_mcp_and_no_builtin_tools(tmp_pa
     assert command[command.index("--tools") + 1] == ""
     assert command[command.index("--model") + 1] == "sonnet"
     assert command[command.index("--effort") + 1] == "medium"
-    mcp_args = calls["config"]["mcpServers"]["trade_republic"]["args"]
+    mcp_args = calls["config"]["mcpServers"]["tradingagents-traderepublic-simulation"]["args"]
     assert str(tmp_path / "decision-journal.json") in mcp_args
     allowed_tools = command[command.index("--allowedTools") + 1:command.index("--strict-mcp-config")]
-    assert "mcp__trade_republic__tr_decision_context" in allowed_tools
-    assert "mcp__trade_republic__tr_record_decision" in allowed_tools
-    assert "mcp__trade_republic__tr_research_bundle" in allowed_tools
+    assert "mcp__tradingagents-traderepublic-simulation__tr_decision_context" in allowed_tools
+    assert "mcp__tradingagents-traderepublic-simulation__tr_record_decision" in allowed_tools
+    assert "mcp__tradingagents-traderepublic-simulation__tr_research_bundle" in allowed_tools
     assert "--no-session-persistence" in command
-    assert set(calls["config"]["mcpServers"]) == {"trade_republic"}
+    assert set(calls["config"]["mcpServers"]) == {"tradingagents-traderepublic-simulation"}
     assert "TRADINGAGENTS_TR_SESSION_FILE" not in calls["env"]
     assert calls["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert result["cost_usd"] == 0.1
-    assert result["tool_calls"][0]["name"] == "mcp__trade_republic__tr_quote"
+    assert result["tool_calls"][0]["name"] == "mcp__tradingagents-traderepublic-simulation__tr_quote"
+    assert result["tool_calls"][0]["status"] == "completed"
+    assert result["tool_calls"][0]["duration_seconds"] >= 0
     assert result["provider_model_id"] == "claude-sonnet-4-5-20250929"
+    assert [item["type"] for item in progress] == ["tool_started", "tool_completed"]
+    assert "PRIVATE TOOL RESULT" not in repr(progress)
+
+
+def test_claude_runner_fails_closed_on_malformed_jsonl_without_echoing_content():
+    import tradingagents.evaluation.claude_code_runner as claude_runner
+
+    with pytest.raises(claude_runner.ClaudeRunnerError, match="invalid JSONL") as exc_info:
+        claude_runner._summarize_stream('{"type":"private event"}\nPRIVATE MALFORMED CONTENT\n')
+
+    assert "PRIVATE MALFORMED CONTENT" not in str(exc_info.value)
 
 
 def test_claude_runner_returns_structured_budget_exhaustion_cost_without_stderr(
@@ -189,7 +260,7 @@ def test_claude_runner_returns_structured_budget_exhaustion_cost_without_stderr(
                 "type": "assistant",
                 "message": {"content": [{
                     "type": "tool_use", "id": "tool-1",
-                    "name": "mcp__trade_republic__tr_quote", "input": {"isin": _ISIN},
+                    "name": "mcp__tradingagents-traderepublic-simulation__tr_quote", "input": {"isin": _ISIN},
                 }]},
             },
             {
@@ -212,7 +283,7 @@ def test_claude_runner_returns_structured_budget_exhaustion_cost_without_stderr(
         )
 
     monkeypatch.setattr(claude_runner.shutil, "which", lambda _name: "/usr/bin/claude")
-    monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
+    _patch_runner_stream(monkeypatch, claude_runner, fake_run)
 
     result = ClaudeCodeRunner().run(
         "Review the account.", scenario_path=tmp_path / "scenario.json",
@@ -226,7 +297,7 @@ def test_claude_runner_returns_structured_budget_exhaustion_cost_without_stderr(
     assert result["cost_usd"] == 0.0070888
     assert result["cost_reported"] is True
     assert result["response"] == ""
-    assert result["tool_calls"][0]["name"] == "mcp__trade_republic__tr_quote"
+    assert result["tool_calls"][0]["name"] == "mcp__tradingagents-traderepublic-simulation__tr_quote"
     assert "private" not in repr(result)
 
 
@@ -260,7 +331,7 @@ def test_agent_evaluation_preserves_budget_limited_order_and_reported_cost(tmp_p
                 "cost_usd": 1.15,
                 "cost_reported": True,
                 "duration_seconds": 1.0,
-                "tool_calls": [{"name": "mcp__trade_republic__tr_request_order", "input": {}}],
+                "tool_calls": [{"name": "mcp__tradingagents-traderepublic-simulation__tr_request_order", "input": {}}],
             }
 
     runner = BudgetStopAfterOrderRunner()
@@ -356,6 +427,33 @@ def test_codex_evaluation_runs_all_scheduled_reviews_without_a_usd_ceiling(tmp_p
     assert all(item["usage"]["input_tokens"] == 100 for item in trace)
 
 
+def test_opencode_evaluation_uses_provider_model_and_records_client(tmp_path):
+    runner = HoldRunner()
+    run_dir = run_agent_evaluation(
+        _scenario(tmp_path), runner=runner, output_root=tmp_path / "runs",
+        run_id="opencode-client", model="openai/gpt-6.1", client="opencode",
+        max_steps=2, every_n_bars=1, warmup_bars=0,
+        max_budget_usd=None, min_turn_budget_usd=0.0,
+    )
+    report = read_agent_evaluation(run_dir)
+
+    assert len(runner.calls) == 2
+    assert report["model"]["name"] == "openai/gpt-6.1"
+    assert report["model"]["client"] == "opencode"
+    assert report["execution_boundary"]["opencode_external_mcp_enabled"] is True
+
+
+def test_opencode_evaluation_requires_provider_model_and_no_cost_ceiling(tmp_path):
+    with pytest.raises(SimulationError, match="provider/model"):
+        run_agent_evaluation(
+            _scenario(tmp_path), model="sonnet", client="opencode", max_budget_usd=None,
+        )
+    with pytest.raises(SimulationError, match="max_budget_usd=None"):
+        run_agent_evaluation(
+            _scenario(tmp_path), model="openai/gpt-6.1", client="opencode", max_budget_usd=1.0,
+        )
+
+
 def test_claude_evaluation_still_requires_a_finite_usd_ceiling(tmp_path):
     with pytest.raises(SimulationError, match="finite USD cost ceiling"):
         run_agent_evaluation(
@@ -371,7 +469,7 @@ def test_codex_sanitized_failure_reason_reaches_evaluator_error(tmp_path):
 
     class FailedCodexRunner:
         def run(self, _prompt, **_kwargs):
-            raise CodexRunnerError("Codex MCP call trade_republic.tr_research_bundle did not complete (status=failed)")
+            raise CodexRunnerError("Codex MCP call tradingagents-traderepublic-simulation.tr_research_bundle did not complete (status=failed)")
 
     with pytest.raises(SimulationError, match="tr_research_bundle.*status=failed"):
         run_agent_evaluation(
@@ -419,6 +517,30 @@ def test_evaluate_agent_cli_exposes_and_reports_minimum_turn_budget(tmp_path, mo
     assert "1/4" in result.output
 
 
+def test_cli_progress_reports_review_and_tool_completion(monkeypatch):
+    import cli.simulation_commands as commands
+
+    output = []
+    monkeypatch.setattr(commands.typer, "echo", lambda message, **_kwargs: output.append(message))
+
+    commands._evaluation_progress({
+        "type": "review_started", "review_index": 2, "review_count": 8,
+        "as_of": "2026-01-08T00:00:00Z",
+    })
+    commands._evaluation_progress({
+        "type": "tool_completed", "tool": "mcp__tradingagents-traderepublic-simulation__tr_research_bundle",
+        "status": "completed", "duration_seconds": 1.25, "tool_count": 5,
+    })
+    commands._evaluation_progress({
+        "type": "review_completed", "review_index": 2, "review_count": 8,
+        "duration_seconds": 20.5, "tool_count": 3,
+    })
+
+    assert "Revisión 2/8 iniciada" in output[0]
+    assert "5 herramientas; tr_research_bundle: completed en 1.2s" in output[1]
+    assert "finalizada en 20.5s (3 herramientas)" in output[2]
+
+
 def test_evaluate_agent_cli_accepts_codex_no_cost_limit_and_formats_unknown_cost(
     tmp_path, monkeypatch
 ):
@@ -460,6 +582,45 @@ def test_evaluate_agent_cli_accepts_codex_no_cost_limit_and_formats_unknown_cost
     assert calls["max_budget_usd"] is None
     assert "model cost: unknown" in result.output
     assert "$0.0000" not in result.output
+
+
+def test_evaluate_agent_cli_routes_opencode_with_explicit_uncapped_model(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    import cli.simulation_commands as commands
+
+    calls = {}
+    report = {
+        "agent_execution": {
+            "status": "completed", "stop_reason": None,
+            "planned_reviews": 1, "completed_reviews": 1, "replay_completed": True,
+        },
+        "metrics": {
+            "initial_equity": 1000.0, "final_equity": 1000.0, "net_profit": 0.0,
+            "total_return_pct": 0.0, "total_fees": 0.0, "max_drawdown_pct": 0.0,
+            "model_cost_usd": None, "model_cost_complete": False,
+            "model_budget_usd": None, "decisions": 1,
+        },
+        "baselines": {"equal_weight_buy_and_hold": {"status": "unavailable"}},
+    }
+
+    def fake_evaluation(scenario, **kwargs):
+        calls["scenario"] = scenario
+        calls.update(kwargs)
+        return tmp_path
+
+    monkeypatch.setattr(commands, "run_agent_evaluation", fake_evaluation)
+    monkeypatch.setattr(commands, "read_agent_evaluation", lambda _run_dir: report)
+    result = CliRunner().invoke(
+        commands.sim_app,
+        ["evaluate-agent", str(_scenario(tmp_path)), "--client", "opencode",
+         "--model", "openai/gpt-6.1", "--no-cost-limit"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert calls["client"] == "opencode"
+    assert calls["model"] == "openai/gpt-6.1"
+    assert calls["max_budget_usd"] is None
 
 
 @pytest.mark.parametrize(
@@ -571,7 +732,6 @@ def test_agent_evaluation_keeps_structured_memory_bounded_over_100_steps(tmp_pat
                 "thesis_summary": "Hold while the dated evidence and invalidation condition remain unchanged.",
                 "invalidation_conditions": ["Close below the observed support level."],
                 "evidence_refs": [],
-                "order_refs": [],
             })
             return {
                 "response": f"PRIVATE_RESPONSE_{sequence}",

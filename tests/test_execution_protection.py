@@ -7,7 +7,7 @@ import pytest
 
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.broker.port import BrokerError, BrokerUnknownResult
-from tradingagents.execution.models import BrokerOrder, OrderSide
+from tradingagents.execution.models import BrokerOrder, BrokerSnapshot, OrderSide
 from tradingagents.execution.store import ExecutionStore
 
 pytestmark = pytest.mark.unit
@@ -44,12 +44,17 @@ class PositionBroker:
         return SimpleNamespace(position_stops=True)
 
     def snapshot(self):
-        return SimpleNamespace(
+        position_values = {symbol: quantity * self.prices[symbol]
+                           for symbol, quantity in self.positions.items()}
+        return BrokerSnapshot(
+            cash=10_000,
+            equity=10_000 + sum(position_values.values()),
+            market_open=True,
             account_key=self.account,
             account_mode="paper",
             positions=dict(self.positions),
             position_avg_prices=dict(self.costs),
-            position_values={s: q * self.prices[s] for s, q in self.positions.items()},
+            position_values=position_values,
             open_orders=list(self.orders.values()) if self.open_complete else None,
             observed_at=self.observed_at or time.time(),
         )

@@ -3,11 +3,11 @@ import time
 
 import pytest
 
+from tests.prepared_execution import submit_rating
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.broker.fake import FakeBroker
 from tradingagents.execution.config import ExecutionConfig, ProtectionPolicy
 from tradingagents.execution.models import IntentState
-from tradingagents.execution.runner import run_ticker
 from tradingagents.execution.store import ExecutionStore
 
 
@@ -18,7 +18,7 @@ def config(mode="post_fill"):
                    "max_orders_per_day": 5, "price_band_pct": 1,
                    "max_consecutive_failures": 3},
         "sizing_mode": "table", "rating_weights": {"Buy": 1, "Overweight": .5, "Underweight": .5},
-        "universe": ["AAPL"], "vote_runs": 1, "vote_quorum": 1,
+        "universe": ["AAPL"],
     })
     return cfg.model_copy(update={"protection": ProtectionPolicy(
         enabled=True, entry_protection_mode=mode, max_loss_per_position_pct=5,
@@ -26,14 +26,9 @@ def config(mode="post_fill"):
         entry_expiry_minutes_before_close=5)})
 
 
-class Graph:
-    def propagate(self, *args, **kwargs):
-        return {"final_decision_structured": {"rating": "Buy"}}, "Buy"
-
-
 def run(store, broker, cfg=None, **kwargs):
-    return run_ticker(Graph(), "AAPL", "2026-10-01", cfg or config(), broker,
-                      store, AuditLog(store), "post-fill", lambda _: 100, **kwargs)
+    return submit_rating("Buy", "AAPL", "2026-10-01", cfg or config(), broker,
+                         store, AuditLog(store), "post-fill", lambda _: 100, **kwargs)
 
 
 @pytest.mark.unit
@@ -83,6 +78,28 @@ def test_manual_approval_preserves_already_reduced_quantity(tmp_path):
     process_pending(store, broker, cfg, AuditLog(store), time.time())
     sent = store.get_intent(outcome.intent.intent_id)
     assert sent.state == IntentState.SUBMITTED and sent.qty == 5
+
+
+@pytest.mark.unit
+def test_approved_post_fill_uses_exchange_date_after_utc_midnight(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from tradingagents.execution.approval import ApprovalPolicy
+    from tradingagents.execution.pending import process_pending
+
+    fixed_now = datetime(2026, 10, 1, 23, 30, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(time, "time", lambda: fixed_now)
+    store = ExecutionStore(tmp_path / "state.db")
+    broker = FakeBroker(10000, 10000, next_close=fixed_now + 3600)
+    outcome = run(store, broker, approval=ApprovalPolicy(), now=lambda: fixed_now)
+    assert outcome.state == IntentState.PENDING_APPROVAL
+    assert store.decide(outcome.intent.intent_id, "approve", "test", "operator")[0]
+
+    process_pending(store, broker, config(), AuditLog(store), fixed_now)
+
+    sent = store.get_intent(outcome.intent.intent_id)
+    assert sent.state == IntentState.SUBMITTED
+    assert sent.execution_date == "2026-10-02"
 
 
 class MissingUnknownBroker(FakeBroker):

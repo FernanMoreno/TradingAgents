@@ -17,9 +17,16 @@ BASE = 1_700_000_000.0
 WEEK = 604_800
 
 
-def evaluate(events, close_of=_closes, **criteria):
-    return build_report(events, [], _config().limits, close_of,
-                        GoLiveCriteria(**{**CRITERIA, **criteria}), today=date(2000, 1, 1))
+def evaluate(events, close_of=_closes, neutral=True, **criteria):
+    from contextlib import nullcontext
+
+    from tests.test_protection_evaluation import statistics_neutral
+
+    # Duration tests judge time provenance, not decision statistics (spec 039).
+    with statistics_neutral() if neutral else nullcontext():
+        return build_report(events, [], _config().limits, close_of,
+                            GoLiveCriteria(**{**CRITERIA, **criteria}), today=date(2026, 12, 31),
+                            open_of=close_of)
 
 
 def timed_history(span=0):
@@ -126,7 +133,9 @@ def test_fractional_hit_rate_and_inconsistency_cannot_round_to_pass():
     for event in third:
         event["at"] = BASE
     third[1]["payload"].update(result="sell", agreeing=2)
-    result = evaluate(events + third, min_hit_rate_20d_pct=66.7, max_inconsistency_pct=33.3)
+    result = evaluate(events + third, neutral=False, min_hit_rate_20d_pct=66.7,
+                      max_inconsistency_pct=33.3)
+    assert result.metrics["hit_rate_20d_pct"] < 66.7           # 2 of 3 must not round up to pass
     assert not criterion(result, "min_hit_rate_20d_pct")["ok"]
     assert not criterion(result, "max_inconsistency_pct")["ok"]
 
@@ -137,6 +146,6 @@ def test_negative_excess_cannot_round_to_zero_and_pass():
     def close_of(symbol):
         return pd.Series([100] * 2 + [100 if symbol == "SPY" else 99.996] * 28, index=days)
 
-    result = evaluate(timed_history(), close_of=close_of, min_avg_excess_return_pct=0)
+    result = evaluate(timed_history(), close_of=close_of, neutral=False, min_avg_excess_return_pct=0)
     assert not criterion(result, "min_avg_excess_return_pct")["ok"]
-    assert criterion(result, "min_avg_excess_return_pct")["value"] < 0
+    assert result.metrics["avg_excess_return_20d_pct"] < 0

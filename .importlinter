@@ -4,18 +4,18 @@ root_packages =
     cli
 include_external_packages = True
 
-# The graph decides; execution validates and routes. Dependency runs one way.
-[importlinter:contract:graph-does-not-know-execution]
-name = Agents and graph never import execution
+# Operational imports stay independent from model SDKs.
+[importlinter:contract:operator-is-model-free]
+name = Operator, MCP, execution, and replay do not import model SDKs
 type = forbidden
 source_modules =
-    tradingagents.agents
-    tradingagents.graph
-    tradingagents.dataflows
-    tradingagents.llm_clients
-forbidden_modules =
+    cli.operator_main
+    cli.exec_commands
     tradingagents.execution
-    tradingagents.redteam
+    tradingagents.replay
+    tradingagents.simulated_traderepublic_service
+    tradingagents.traderepublic_mcp_server
+forbidden_modules = langchain_core, langchain_anthropic, langchain_google_genai, langchain_openai, langgraph
 
 # Evidence is a leaf: rules and quarantine only, usable by graph or execution.
 [importlinter:contract:evidence-is-a-leaf]
@@ -23,10 +23,7 @@ name = Evidence imports neither execution nor graph
 type = forbidden
 source_modules =
     tradingagents.evidence
-forbidden_modules =
-    tradingagents.execution
-    tradingagents.graph
-    tradingagents.agents
+forbidden_modules = tradingagents.execution
 
 # The portfolio replay is an offline core; network downloads live in the CLI adapter.
 [importlinter:contract:simulation-is-offline]

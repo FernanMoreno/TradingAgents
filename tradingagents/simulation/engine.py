@@ -134,7 +134,7 @@ def _portfolio_row(timestamp: str, cash: Decimal, positions: dict[str, int],
     }
 
 
-def _execute(scenario: Scenario) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+def _execute(scenario: Scenario, decider: Any = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     cash = _money(scenario.initial_cash)
     positions = {symbol: quantity for symbol, quantity in scenario.initial_positions.items() if quantity > 0}
     avg_cost = {symbol: scenario.initial_prices[symbol] for symbol in positions}
@@ -162,6 +162,9 @@ def _execute(scenario: Scenario) -> tuple[list[dict[str, Any]], list[dict[str, A
     stale_timestamps = set(scenario.faults["stale_candle_timestamps"])
     reject_numbers = set(scenario.faults["reject_order_numbers"])
     unknown_numbers = set(scenario.faults["unknown_result_order_numbers"])
+    gate_reasons: dict[str, int] = {}
+    if scenario.strategy["type"] == "decision_log" and decider is None:
+        raise SimulationError("decision_log scenarios run with: tradingagents sim replay <scenario>")
     _append_event(events, "simulation_started", "START", fingerprint=scenario.fingerprint)
 
     for when in sorted(instruments_at_time):
@@ -262,7 +265,30 @@ def _execute(scenario: Scenario) -> tuple[list[dict[str, Any]], list[dict[str, A
 
             marks[symbol] = candle.close
             histories[symbol].append(candle)
-            action, reason, signal_quantity = _signal(instrument, histories[symbol], scenario.strategy)
+            decided_limit = None
+            if decider is None:
+                action, reason, signal_quantity = _signal(instrument, histories[symbol], scenario.strategy)
+            else:
+                value = sum((Decimal(qty) * marks.get(held, Decimal("0"))
+                             for held, qty in positions.items()), Decimal("0"))
+                account = {
+                    "cash": cash, "positions": dict(positions), "marks": dict(marks),
+                    "avg_cost": dict(avg_cost), "equity": _money(cash + value),
+                    "previous_equity": portfolio[-1]["equity"],
+                    "pending": [dict(item) for item in pending.values()],
+                    "order_number": order_number,
+                }
+                outcome = decider.decide(symbol, candle, account)
+                if outcome is None:
+                    continue
+                action, reason = outcome["action"], outcome.get("reason")
+                signal_quantity = outcome.get("quantity")
+                decided_limit = outcome.get("limit_price")
+                if outcome.get("rejected"):
+                    gate_reasons[outcome["rejected"]] = gate_reasons.get(outcome["rejected"], 0) + 1
+                    _append_event(events, "gate_rejected", candle.timestamp, symbol=symbol,
+                                  action=action, reason=outcome["rejected"], **outcome.get("meta", {}))
+                    continue
             if action is None:
                 continue
             available = positions.get(symbol, 0)
@@ -284,7 +310,8 @@ def _execute(scenario: Scenario) -> tuple[list[dict[str, Any]], list[dict[str, A
                               order_id=old_order["id"], symbol=symbol,
                               reason="opposite_signal", filled_quantity=old_order["filled_quantity"])
             order_number += 1
-            limit_price = (_limit_price(action, candle.close, scenario.strategy["limit_offset_bps"])
+            limit_price = (decided_limit if decided_limit is not None
+                           else _limit_price(action, candle.close, scenario.strategy["limit_offset_bps"])
                            if scenario.strategy["order_type"] == "limit" else None)
             order = {
                 "id": f"sim-{order_number:06d}",
@@ -303,6 +330,8 @@ def _execute(scenario: Scenario) -> tuple[list[dict[str, Any]], list[dict[str, A
                           order_id=order["id"], symbol=symbol, side=action, quantity=quantity,
                           order_type=order["order_type"], limit_price=limit_price,
                           reason=reason)
+            if decider is not None:
+                decider.accepted(order)
             if order_number in reject_numbers:
                 rejected_count += 1
                 _append_event(events, "order_rejected", candle.timestamp,
@@ -359,6 +388,9 @@ def _execute(scenario: Scenario) -> tuple[list[dict[str, Any]], list[dict[str, A
         "ending_cash": cash,
         "ending_positions": final_positions,
     }
+    if decider is not None:
+        metrics["gate_rejected_orders"] = sum(gate_reasons.values())
+        metrics["gate_rejection_reasons"] = dict(sorted(gate_reasons.items()))
     report = {
         "status": "simulated",
         "label": "Offline portfolio simulation; results are exploratory and do not predict future returns.",
@@ -388,6 +420,10 @@ def _execute(scenario: Scenario) -> tuple[list[dict[str, Any]], list[dict[str, A
         },
         "metrics": metrics,
     }
+    if decider is not None:
+        report["execution_boundary"]["production_gate_used"] = True
+        report["execution_boundary"]["execution_store_used"] = True  # throwaway store, never real state
+        report["replay"] = decider.report(scenario, portfolio, events)
     return events, fills, portfolio, report
 
 
@@ -410,13 +446,13 @@ def _write_csv(path: Path, records: list[dict[str, Any]], fieldnames: list[str])
 
 
 def run_simulation(scenario_path: str | Path, *, output_root: str | Path | None = None,
-                   run_id: str | None = None) -> Path:
+                   run_id: str | None = None, decider: Any = None) -> Path:
     """Replay a local scenario and atomically publish a unique simulation run."""
     scenario = load_scenario(scenario_path)
     selected_id = run_id or f"sim-{scenario.fingerprint[:12]}"
     if not _RUN_ID.fullmatch(selected_id) or selected_id in {".", ".."}:
         raise SimulationError("run_id must use 1-80 letters, digits, dot, underscore, or hyphen")
-    events, fills, portfolio, report = _execute(scenario)
+    events, fills, portfolio, report = _execute(scenario, decider)
     report["run_id"] = selected_id
     root = Path(output_root).expanduser().resolve() if output_root is not None else (
         Path.home() / ".tradingagents" / "simulation-runs"

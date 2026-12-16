@@ -166,8 +166,10 @@ class TradeRepublicBroker:
         return ProtectionCapabilities(position_stops=True, single_order_exit=True)
 
     def _request_for_intent(self, intent: OrderIntent, order_type: str) -> TradeRepublicOrderRequest:
-        if not intent.instrument_isin or not intent.exchange_id:
-            raise BrokerError("Trade Republic order requires a resolved ISIN and exchange id")
+        if not intent.instrument_isin or not intent.exchange_id or not intent.instrument_currency:
+            raise BrokerError(
+                "Trade Republic order requires a resolved ISIN, exchange id, and currency"
+            )
         if order_type == "limit":
             return TradeRepublicOrderRequest(
                 isin=intent.instrument_isin,
@@ -216,20 +218,61 @@ class TradeRepublicBroker:
             except Exception:
                 clock = {"is_open": False, "next_close": None}
             self._account_key = account.account_key
-            positions = {row.instrument.data_symbol or row.instrument.ticker: float(row.quantity)
-                         for row in account.positions}
+            listing_symbols = [
+                (row.instrument.data_symbol or row.instrument.ticker,
+                 row.instrument.isin, row.instrument.exchange_id)
+                for row in (*account.positions, *account.orders)
+                if row.instrument is not None
+            ]
+            symbol_counts = {
+                symbol: len({(isin, exchange) for candidate, isin, exchange in listing_symbols
+                             if candidate == symbol})
+                for symbol, _isin, _exchange in listing_symbols
+            }
+
+            def position_key(instrument) -> str:
+                symbol = instrument.data_symbol or instrument.ticker
+                if symbol_counts.get(symbol, 0) > 1:
+                    return f"{instrument.isin}@{instrument.exchange_id}"
+                return symbol
+
+            position_keys = {
+                id(row): position_key(row.instrument)
+                for row in account.positions
+            }
+            positions = {position_keys[id(row)]: float(row.quantity) for row in account.positions}
+            position_instruments = {
+                position_keys[id(row)]: {
+                    "ticker": row.instrument.ticker,
+                    "isin": row.instrument.isin,
+                    "exchange_id": row.instrument.exchange_id,
+                    "currency": row.instrument.currency,
+                    "data_symbol": row.instrument.data_symbol,
+                }
+                for row in account.positions
+            }
             position_values = None
             position_avg_prices = None
             if all(row.current_value is not None and row.current_value.currency == "EUR"
                    for row in account.positions):
-                position_values = {row.instrument.data_symbol or row.instrument.ticker:
-                                   float(row.current_value.amount) for row in account.positions}
+                position_values = {position_keys[id(row)]: float(row.current_value.amount)
+                                   for row in account.positions}
             if all(row.average_price is not None and row.average_price.currency == row.instrument.currency
                    for row in account.positions):
-                position_avg_prices = {row.instrument.data_symbol or row.instrument.ticker:
-                                       float(row.average_price.amount) for row in account.positions}
+                position_avg_prices = {position_keys[id(row)]: float(row.average_price.amount)
+                                       for row in account.positions}
+            currencies: dict[str, str] = {}
+
+            def note_currency(instrument) -> None:
+                if instrument is not None and instrument.currency:
+                    currencies[position_key(instrument).upper()] = instrument.currency
+
+            for row in account.positions:
+                if row.instrument.currency:
+                    currencies[position_keys[id(row)]] = row.instrument.currency
             orders, complete = [], True
             for row in account.orders:
+                note_currency(row.instrument)
                 if not row.order_id or row.instrument is None or row.side is None or row.quantity is None:
                     complete = False
                     continue
@@ -251,7 +294,7 @@ class TradeRepublicBroker:
                     client_order_id=row.client_process_id or f"tr:{row.order_id}",
                     status=_status(row.status),
                     filled_qty=float(row.filled_quantity),
-                    symbol=row.instrument.data_symbol or row.instrument.ticker,
+                    symbol=position_key(row.instrument),
                     instrument_isin=row.instrument.isin,
                     exchange_id=row.instrument.exchange_id,
                     side=OrderSide(row.side),
@@ -275,7 +318,10 @@ class TradeRepublicBroker:
                 account_mode="live",
                 currency=account.available_cash.currency,
                 account_key=account.account_key,
+                session_timezone=self.session_timezone,
                 position_avg_prices=position_avg_prices,
+                instrument_currencies=currencies,
+                position_instruments=position_instruments,
                 observed_at=account.observed_at.timestamp(),
             )
 

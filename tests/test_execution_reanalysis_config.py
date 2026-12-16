@@ -1,4 +1,4 @@
-"""Opt-in configuration and fail-closed event budget requirements."""
+"""Review-event configuration and read-compatible legacy migration."""
 
 import pytest
 from pydantic import ValidationError
@@ -31,35 +31,33 @@ def _config(**overrides):
     return ExecutionConfig.model_validate({**BASE, **overrides})
 
 
-def test_event_reanalysis_is_disabled_by_default_and_preserves_watch_behavior():
+def test_review_events_are_disabled_by_default():
     assert _config().watch is None
-    assert _config(watch={}).watch.event_reanalysis is None
+    assert _config(watch={}).watch.review_event_policy is None
 
-    policy = _config(watch={**WATCH_BOUNDS, "event_reanalysis": {}}).watch.event_reanalysis
+    policy = _config(watch={**WATCH_BOUNDS, "review_events": {}}).watch.review_event_policy
     assert policy.enabled is False
     assert policy.gap_threshold_pct == 4
     assert policy.cooldown_hours == 4
-    assert policy.max_triggered_reanalyses_per_day == 3
 
 
-def test_enabling_event_reanalysis_requires_the_global_analysis_cap():
-    with pytest.raises(ValidationError, match="max_analyses_per_day"):
-        _config(watch={**WATCH_BOUNDS, "event_reanalysis": {"enabled": True}})
+def test_legacy_reanalysis_key_migrates_without_budget_or_model_settings():
+    config = _config(watch={**WATCH_BOUNDS, "event_reanalysis": {"enabled": True}})
+
+    assert config.watch.event_reanalysis.enabled is True
+    assert config.watch.review_event_policy.enabled is True
+    assert not hasattr(config, "budget")
 
 
-def test_event_reanalysis_requires_the_watch_to_be_enabled():
+def test_review_events_require_watch_to_be_enabled():
     with pytest.raises(ValidationError, match="watch"):
-        _config(watch={"event_reanalysis": {"enabled": True}},
-                budget={"max_analyses_per_day": 24})
+        _config(watch={"review_events": {"enabled": True}})
 
 
-def test_event_reanalysis_accepts_an_explicit_shared_budget():
-    policy = _config(
-        watch={**WATCH_BOUNDS, "event_reanalysis": {"enabled": True}},
-        budget={"max_analyses_per_day": 24},
-    ).watch.event_reanalysis
-
-    assert policy.enabled is True
+@pytest.mark.parametrize("key", ["budget", "concurrency", "vote_runs", "vote_quorum", "checkpoint_enabled"])
+def test_retired_graph_settings_give_migration_direction(key):
+    with pytest.raises(ValidationError, match="retired graph settings"):
+        _config(**{key: 1})
 
 
 @pytest.mark.parametrize(
@@ -68,11 +66,8 @@ def test_event_reanalysis_accepts_an_explicit_shared_budget():
         ("gap_threshold_pct", 0),
         ("gap_threshold_pct", 101),
         ("cooldown_hours", 0),
-        ("max_triggered_reanalyses_per_day", 0),
     ],
 )
-def test_event_reanalysis_rejects_invalid_limits(field, value):
+def test_review_events_reject_invalid_limits(field, value):
     with pytest.raises(ValidationError):
-        _config(
-            watch={**WATCH_BOUNDS, "event_reanalysis": {field: value}},
-        )
+        _config(watch={**WATCH_BOUNDS, "review_events": {field: value}})

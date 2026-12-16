@@ -1,6 +1,8 @@
 import asyncio
 from decimal import Decimal
 
+import pytest
+
 from tradingagents.execution.broker.traderepublic.provider import TradeRepublicProvider
 
 
@@ -137,6 +139,114 @@ def test_provider_normalizes_current_cash_and_category_position_payloads():
     assert snapshot.positions[0].average_price.currency == "USD"
     assert snapshot.positions[0].current_value is None
     assert snapshot.equity is None
+
+
+def test_provider_keeps_position_when_average_buy_in_currency_is_ambiguous():
+    class CurrencylessAverageBuyInClient(FixtureTRClient):
+        async def cash(self):
+            return [{"accountNumber": "cash-account", "currencyId": "EUR", "amount": "1000"}]
+
+        async def available_cash(self):
+            return [{"accountNumber": "cash-account", "currencyId": "EUR", "amount": "700"}]
+
+        async def portfolio(self):
+            return {"categories": [{
+                "categoryType": "stocksAndETFs",
+                "positions": [{
+                    "isin": "US0378331005",
+                    "netSize": "2",
+                    "averageBuyIn": "180.00",
+                }],
+            }]}
+
+        async def instrument(self, isin):
+            return {
+                "isin": isin,
+                "shortName": "Apple",
+                "homeSymbol": "AAPL",
+                "currency": "USD",
+                "notionalCurrency": "USD",
+                "exchangeIds": ["LSX", "XETRA"],
+                "listings": [{"currencyId": "USD"}, {"currencyId": "EUR"}],
+            }
+
+    async def scenario():
+        return await TradeRepublicProvider(CurrencylessAverageBuyInClient()).account_snapshot()
+
+    snapshot = asyncio.run(scenario())
+
+    assert len(snapshot.positions) == 1
+    assert snapshot.positions[0].quantity == 2
+    assert snapshot.positions[0].instrument.currency is None
+    assert snapshot.positions[0].average_price is None
+    assert snapshot.positions[0].current_value is None
+    assert snapshot.equity is None
+
+
+def test_provider_keeps_explicit_average_buy_in_currency_without_instrument_currency():
+    class ExplicitAverageBuyInCurrencyClient(FixtureTRClient):
+        async def portfolio(self):
+            return {"categories": [{"positions": [{
+                "isin": "US0378331005",
+                "netSize": "2",
+                "averageBuyIn": {"amount": "180.00", "currencyId": "USD"},
+            }]}]}
+
+        async def instrument(self, isin):
+            return {"isin": isin, "shortName": "Apple", "homeSymbol": "AAPL"}
+
+    async def scenario():
+        return await TradeRepublicProvider(ExplicitAverageBuyInCurrencyClient()).account_snapshot()
+
+    snapshot = asyncio.run(scenario())
+
+    assert snapshot.positions[0].average_price.amount == 180
+    assert snapshot.positions[0].average_price.currency == "USD"
+
+
+@pytest.mark.parametrize(
+    ("notional_currency", "explicit_currency", "listings", "expected_currency"),
+    [
+        ("USD", None, [{"currencyId": "USD"}, {"currencyId": "USD"}], "USD"),
+        (None, None, [{"currencyId": "USD"}, {"currencyId": "USD"}], "USD"),
+        ("USD", None, [{"currencyId": "USD"}, {"currencyId": "EUR"}], None),
+        ("USD", None, [{"currencyId": "USD"}, {}], None),
+        ("USD", "USD", [{"currencyId": "USD"}, {}], None),
+    ],
+)
+def test_provider_uses_only_unambiguous_instrument_currency_for_average_buy_in(
+    notional_currency, explicit_currency, listings, expected_currency,
+):
+    class NotionalCurrencyClient(FixtureTRClient):
+        async def portfolio(self):
+            return {"categories": [{"positions": [{
+                "isin": "US0378331005",
+                "netSize": "2",
+                "averageBuyIn": "180.00",
+            }]}]}
+
+        async def instrument(self, isin):
+            return {
+                "isin": isin,
+                "tickerSymbol": "AAPL",
+                "currency": explicit_currency,
+                "notionalCurrency": notional_currency,
+                "exchangeIds": ["LSX", "XETRA"],
+                "listings": listings,
+            }
+
+    async def scenario():
+        return await TradeRepublicProvider(NotionalCurrencyClient()).account_snapshot()
+
+    snapshot = asyncio.run(scenario())
+
+    assert snapshot.positions[0].quantity == 2
+    assert snapshot.positions[0].instrument.currency == expected_currency
+    if expected_currency:
+        assert snapshot.positions[0].average_price.amount == 180
+        assert snapshot.positions[0].average_price.currency == expected_currency
+    else:
+        assert snapshot.positions[0].average_price is None
 
 
 def test_provider_rejects_ambiguous_current_cash_rows():

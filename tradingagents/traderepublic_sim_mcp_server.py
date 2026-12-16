@@ -33,7 +33,7 @@ def create_simulation_server(
     )
     return create_server(
         service,
-        server_name="Trade Republic" if blind else "tradingagents-traderepublic-simulation",
+        server_name="tradingagents-traderepublic-simulation",
         simulated=True,
         blind=blind,
     )

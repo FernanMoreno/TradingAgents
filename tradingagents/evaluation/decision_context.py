@@ -76,6 +76,7 @@ class DecisionMemoryRecord(BaseModel):
     invalidation_conditions: list[str] = Field(default_factory=list, max_length=10)
     evidence_refs: list[DecisionEvidenceReference] = Field(default_factory=list, max_length=20)
     order_refs: list[DecisionOrderReference] = Field(default_factory=list, max_length=20)
+    review_event_ids: list[str] = Field(default_factory=list, max_length=50)
     outcome: Literal[
         "pending", "filled", "partially_filled", "expired", "canceled", "rejected", "unknown",
         "not_applicable",
@@ -109,11 +110,23 @@ class DecisionRecordInput(BaseModel):
     thesis_summary: str = Field(min_length=1, max_length=4000)
     invalidation_conditions: list[str] = Field(default_factory=list, max_length=10)
     evidence_refs: list[DecisionEvidenceReference] = Field(default_factory=list, max_length=20)
-    order_refs: list[DecisionOrderReference] = Field(default_factory=list, max_length=20)
-    outcome: Literal[
-        "pending", "filled", "partially_filled", "expired", "canceled", "rejected", "unknown",
-        "not_applicable",
-    ] = "not_applicable"
+    review_event_ids: list[str] = Field(
+        default_factory=list,
+        max_length=50,
+        description=(
+            "Event ids from tr_wait_for_trigger that this decision reviewed. "
+            "The server acknowledges them atomically with the decision."
+        ),
+    )
+    @field_validator("review_event_ids")
+    @classmethod
+    def _unique_review_events(cls, values: list[str]) -> list[str]:
+        normalized = [value.strip() if isinstance(value, str) else value for value in values]
+        if any(not isinstance(value, str) or not value or len(value) > 160 for value in normalized):
+            raise ValueError("review event ids must contain 1-160 characters")
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("review event ids must be unique")
+        return normalized
 
     @model_validator(mode="before")
     @classmethod
@@ -198,6 +211,7 @@ def select_decision_records(
     decision_time: datetime | str,
     candidate_isins: Iterable[str] = (),
     policy: DecisionContextPolicy | None = None,
+    execution_results: Iterable[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Select recent, relevant records in a deterministic byte/count budget."""
     selected_policy = policy or DecisionContextPolicy()
@@ -207,6 +221,13 @@ def select_decision_records(
         if isinstance(value, str) and value.strip()
     }
     eligible: list[tuple[DecisionMemoryRecord, bool, bool]] = []
+    results_by_id = {}
+    for item in execution_results:
+        if not isinstance(item, dict) or not isinstance(item.get("decision_id"), str):
+            continue
+        available = item.get("available_as_of")
+        if isinstance(available, str) and _time(available) <= now:
+            results_by_id[item["decision_id"]] = item
     future_ids: list[str] = []
     for raw in records:
         record = _record(raw)
@@ -234,6 +255,9 @@ def select_decision_records(
             "stale": stale,
             "selection_reason": "candidate match" if relevant else "most recent available record",
         }
+        execution_result = results_by_id.get(record.decision_id)
+        if execution_result is not None:
+            rendered["execution_result"] = execution_result
         size = len(json.dumps(
             rendered, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode())
@@ -264,6 +288,7 @@ def build_decision_context(
     records: Iterable[DecisionMemoryRecord | dict[str, Any]],
     decision_time: datetime | str,
     policy: DecisionContextPolicy | None = None,
+    execution_results: Iterable[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Keep current broker/evaluator state authoritative and memory subordinate."""
     selected = select_decision_records(
@@ -275,8 +300,10 @@ def build_decision_context(
             if isinstance(item, dict)
         ),
         policy=policy,
+        execution_results=execution_results,
     )
     return {
+        "schema_version": 2,
         "decision_time": _time(decision_time).isoformat().replace("+00:00", "Z"),
         "account_snapshot": account_snapshot,
         "risk_mandate": risk_mandate,

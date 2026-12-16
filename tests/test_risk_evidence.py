@@ -2,6 +2,7 @@
 
 import time
 from copy import deepcopy
+from datetime import date
 
 import pytest
 
@@ -56,8 +57,12 @@ def evidence(order, **updates):
 
 
 def report(events, orders=(), limits=None):
-    return build_report(events, list(orders), limits or _config().limits, _closes,
-                        GoLiveCriteria(**CRITERIA))
+    from tests.test_protection_evaluation import statistics_neutral
+
+    with statistics_neutral():  # these tests judge risk evidence, not decision statistics (spec 039)
+        return build_report(events, list(orders), limits or _config().limits, _closes,
+                            GoLiveCriteria(**CRITERIA), open_of=_closes,
+                            today=date(2026, 12, 31))
 
 
 def criterion(result, name):
@@ -241,8 +246,12 @@ def test_legacy_decision_after_supported_paper_run_still_lacks_coverage():
     later["payload"].pop("run_id")
     events.append(later)
     result = report(events)
-    assert result.metrics["decisions"] == 2
-    assert not criterion(result, "equity_evidence_complete")["ok"]
+    assert result.metrics["decisions"] == 1
+    assert {row["reason"] for row in result.metrics["daily_projection_excluded"]} == {
+        "incompatible_mode",
+    }
+    assert not criterion(result, "daily_projection_unambiguous")["ok"]
+    assert not result.passed
 
 
 @pytest.mark.parametrize("limit", ["symbol", "capital", "cash"])

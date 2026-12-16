@@ -9,18 +9,17 @@ import threading
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Literal
-from zoneinfo import ZoneInfo
 
 from tradingagents.execution.bounded_read import bounded_read
+from tradingagents.execution.broker.traderepublic.models import InstrumentIdentity
 from tradingagents.execution.config import ExecutionConfig
 from tradingagents.execution.market_data import MarketDataSnapshot
 from tradingagents.execution.models import BrokerSnapshot, IntentState, OrderIntent, OrderSide
 from tradingagents.execution.reanalysis import scan_gap_events, scan_sec_filings
+from tradingagents.execution.session_clock import session_date
 from tradingagents.execution.store import ExecutionStore
 
-_NEW_YORK = ZoneInfo("America/New_York")
 _EQUITY_SYMBOL = re.compile(r"^[A-Z]{1,5}(\.[A-Z])?$")
 _WATCH_NOTIFICATION_CLAIM_TTL = 60.0
 _WATCH_NOTIFICATION_HEARTBEAT = 15.0
@@ -121,9 +120,9 @@ def _validate_snapshot(snapshot: BrokerSnapshot, broker, now: float,
         _finite("position_quantity", quantity)
 
 
-def _session_date(now: float) -> str:
+def _session_date(now: float, timezone_name: str = "America/New_York") -> str:
     try:
-        return datetime.fromtimestamp(now, _NEW_YORK).date().isoformat()
+        return session_date(now, timezone_name)
     except (OverflowError, OSError, ValueError) as exc:
         raise _WatchObservationError("invalid_watch_time") from exc
 
@@ -255,13 +254,20 @@ def _reserve_daily_loss_notification(store, account_key: str, mode: str,
 
 
 def _close_intent(account_key: str, mode: str, session_date: str,
-                  ticker: str, quantity: int, bid: float) -> OrderIntent:
+                  ticker: str, quantity: int, bid: float,
+                  instrument: InstrumentIdentity | dict | None = None) -> OrderIntent:
+    identity = InstrumentIdentity.model_validate(instrument) if instrument is not None else None
+    if mode == "live" and identity is None:
+        raise ValueError("watch_close_instrument_identity_missing")
     digest = hashlib.sha256(
         f"{account_key}|{mode}|{session_date}|{ticker}|close".encode()
     ).hexdigest()
     return OrderIntent(
         intent_id=f"watch-{digest[:32]}", client_order_id=f"ta-watch-{digest[:32]}",
         run_id=f"watch-{session_date}", ticker=ticker, trade_date=session_date,
+        instrument_isin=identity.isin if identity else None,
+        exchange_id=identity.exchange_id if identity else None,
+        instrument_currency=identity.currency if identity else None,
         execution_date=session_date, side=OrderSide.SELL, qty=quantity,
         limit_price=bid, reference_price=bid, rating="Position loss limit",
         sizing_source="watch_full_position", mode=mode,
@@ -272,10 +278,21 @@ def _dispatch_close_action(action_id: str, details: dict, config, broker, store,
                            audit, notify, approval, live_enabled: bool,
                            account_key: str, mode: str, session_date: str,
                            observed_at: float) -> str:
-    from tradingagents.execution.runner import submit_prepared_intent
+    from tradingagents.execution.runner import _submit_prepared_intent_locked
 
     ticker, quantity, bid = details["ticker"], details["quantity"], details["bid"]
-    intent = _close_intent(account_key, mode, session_date, ticker, quantity, bid)
+    try:
+        intent = _close_intent(
+            account_key, mode, session_date, ticker, quantity, bid,
+            instrument=details.get("position_instrument"),
+        )
+    except ValueError as exc:
+        reason = str(exc)
+        audit.append("watch_close_refused", {"reason": reason, **details},
+                     intent_id=f"watch-{action_id}")
+        store.update_watch_action(action_id, "reserved", "rejected",
+                                  details={"outcome": "rejected", "reason": reason})
+        return "rejected"
     audit.append("watch_close_started", {**details, "intent_id": intent.intent_id},
                  intent_id=intent.intent_id)
 
@@ -293,7 +310,7 @@ def _dispatch_close_action(action_id: str, details: dict, config, broker, store,
     recovered_intent = None
     try:
         with budget:
-            outcome = submit_prepared_intent(
+            outcome = _submit_prepared_intent_locked(
                 intent, config, broker, store, audit,
                 approval=approval, notify=approval_notify,
                 now=lambda: observed_at, live_enabled=live_enabled,
@@ -551,21 +568,25 @@ def run_watch_pass(config: ExecutionConfig, broker, market_data, store: Executio
     mode = initial.account_mode
     account_key = initial.account_key
     account_scope = _scope_key(broker, initial, mode)
-    session_date = _session_date(pass_now)
+    timezone_name = getattr(broker, "session_timezone", "America/New_York")
+    session_date = _session_date(pass_now, timezone_name)
 
     def deliver_pending_notifications():
         elapsed = time.monotonic() - pass_started_monotonic
         notification_at = time.time() if fixed_now is None else fixed_now + elapsed
         _notify_pending_position_actions(
-            store, audit, account_key, mode, _session_date(notification_at), notify,
+            store, audit, account_key, mode, _session_date(notification_at, timezone_name), notify,
             notification_at,
         )
 
-    if policy.event_reanalysis is not None and policy.event_reanalysis.enabled:
+    review_policy = policy.review_event_policy
+    if review_policy is not None and review_policy.enabled:
         try:
             scan_sec_filings(
                 config, store, audit, account_key=account_key, mode=mode,
-                positions=initial.positions, now=pass_now, session_date=session_date,
+                positions=initial.positions,
+                position_instruments=initial.position_instruments,
+                now=pass_now, session_date=session_date,
             )
         except Exception as exc:
             # Event discovery is additive: a source problem must not interrupt
@@ -598,7 +619,7 @@ def run_watch_pass(config: ExecutionConfig, broker, market_data, store: Executio
                     or locked_snapshot.account_mode != initial.account_mode):
                 raise _WatchObservationError("account_changed_during_watch")
             pass_now = checked_at
-            session_date = _session_date(checked_at)
+            session_date = _session_date(checked_at, timezone_name)
             if not locked_snapshot.market_open:
                 audit.append("watch_idle", {
                     "account_key": account_key, "mode": mode, "session_date": session_date,
@@ -703,7 +724,7 @@ def run_watch_pass(config: ExecutionConfig, broker, market_data, store: Executio
                     or final_snapshot.account_mode != mode):
                 raise _WatchObservationError("account_changed_during_watch")
             pass_now = checked_at
-            session_date = _session_date(checked_at)
+            session_date = _session_date(checked_at, timezone_name)
             if not final_snapshot.market_open:
                 audit.append("watch_idle", {
                     "account_key": account_key, "mode": mode, "session_date": session_date,
@@ -763,6 +784,7 @@ def run_watch_pass(config: ExecutionConfig, broker, market_data, store: Executio
                     triggered = True
                     details = {
                         "ticker": ticker, "quantity": int(quantity), "bid": mark.bid,
+                        "position_instrument": (final_snapshot.position_instruments or {}).get(ticker),
                         "average_entry_price": float(basis), "loss_pct": loss_pct,
                         "threshold_pct": policy.max_loss_per_position_pct,
                         "quote_at": mark.observed_at, "quote_age_seconds": age,
@@ -836,6 +858,7 @@ def run_watch_pass(config: ExecutionConfig, broker, market_data, store: Executio
                         continue
                     details = {
                         "ticker": ticker, "quantity": int(quantity), "bid": mark.bid,
+                        "position_instrument": (final_snapshot.position_instruments or {}).get(ticker),
                         "average_entry_price": float(basis),
                         "loss_pct": (mark.bid / basis - 1) * 100,
                         "threshold_pct": policy.max_loss_per_position_pct,
@@ -876,12 +899,13 @@ def run_watch_pass(config: ExecutionConfig, broker, market_data, store: Executio
                 "reason": "notification_state_unavailable", "observed_at": pass_now,
             })
 
-    if (policy.event_reanalysis is not None and policy.event_reanalysis.enabled
-            and final_snapshot.market_open):
+    if review_policy is not None and review_policy.enabled and final_snapshot.market_open:
         try:
             scan_gap_events(
                 config, store, audit, account_key=account_key, mode=mode,
-                positions=final_snapshot.positions, market_snapshot=market_snapshot,
+                positions=final_snapshot.positions,
+                position_instruments=final_snapshot.position_instruments,
+                market_snapshot=market_snapshot,
                 now=pass_now, session_date=session_date,
             )
         except Exception as exc:

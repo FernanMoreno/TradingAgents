@@ -1,6 +1,7 @@
 .git
 .venv
 .env
+.env.*
 .claude
 .idea
 .vscode
@@ -11,5 +12,8 @@ build
 dist
 results
 eval_results
+graphify-out/
+tests/
+specs/
 Dockerfile
 docker-compose.yml

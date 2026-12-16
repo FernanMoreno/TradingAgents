@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -95,6 +95,17 @@ CREATE TABLE IF NOT EXISTS kill_switch (
     reason TEXT,
     activated_by TEXT,
     at REAL
+);
+CREATE TABLE IF NOT EXISTS equity_peaks (
+    account_key TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    peak REAL NOT NULL,
+    last_equity REAL NOT NULL,
+    halted INTEGER NOT NULL DEFAULT 0,
+    halted_at REAL,
+    halt_drawdown_pct REAL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (account_key, mode)
 );
 CREATE TABLE IF NOT EXISTS lease (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -248,6 +259,157 @@ CREATE TABLE IF NOT EXISTS decision_journal_events (
 );
 CREATE INDEX IF NOT EXISTS decision_journal_scope_idx
     ON decision_journal_events(scope_type, scope_id, mode, observed_at, seq);
+CREATE TABLE IF NOT EXISTS decision_evaluation_results (
+    scope_type TEXT NOT NULL, scope_id TEXT NOT NULL, mode TEXT NOT NULL,
+    decision_id TEXT NOT NULL, result_version INTEGER NOT NULL,
+    source_fingerprint TEXT NOT NULL, available_at REAL NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY(scope_type, scope_id, mode, decision_id, result_version, source_fingerprint)
+);
+CREATE INDEX IF NOT EXISTS decision_evaluation_scope_idx
+    ON decision_evaluation_results(scope_type, scope_id, mode, available_at, decision_id);
+CREATE TABLE IF NOT EXISTS review_events (
+    account_key TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    isin TEXT NOT NULL,
+    exchange_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    observed_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    body TEXT NOT NULL,
+    acknowledged_at REAL,
+    acknowledged_by TEXT,
+    PRIMARY KEY(account_key, mode, event_id)
+);
+CREATE INDEX IF NOT EXISTS review_events_pending_idx
+    ON review_events(account_key, mode, expires_at, observed_at);
+CREATE TABLE IF NOT EXISTS shadow_accounts (
+    account_key TEXT PRIMARY KEY,
+    currency TEXT NOT NULL,
+    cash REAL NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    initial_cash REAL NOT NULL DEFAULT 0,
+    day_date TEXT,
+    day_start_equity REAL
+);
+CREATE TABLE IF NOT EXISTS shadow_positions (
+    account_key TEXT NOT NULL,
+    isin TEXT NOT NULL,
+    exchange_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY(account_key, isin, exchange_id)
+);
+CREATE TABLE IF NOT EXISTS shadow_quotes (
+    account_key TEXT NOT NULL,
+    isin TEXT NOT NULL,
+    exchange_id TEXT NOT NULL,
+    quote_key TEXT NOT NULL,
+    observed_at REAL NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY(account_key, isin, exchange_id)
+);
+CREATE TABLE IF NOT EXISTS shadow_orders (
+    account_key TEXT NOT NULL,
+    client_order_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY(account_key, client_order_id),
+    UNIQUE(account_key, order_id)
+);
+CREATE INDEX IF NOT EXISTS shadow_orders_active_idx
+    ON shadow_orders(account_key, state);
+CREATE TABLE IF NOT EXISTS shadow_fills (
+    fill_id TEXT PRIMARY KEY,
+    account_key TEXT NOT NULL,
+    client_order_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    quote_key TEXT NOT NULL,
+    isin TEXT NOT NULL,
+    exchange_id TEXT NOT NULL,
+    quantity REAL NOT NULL,
+    price REAL NOT NULL,
+    fee REAL NOT NULL,
+    quote_at REAL NOT NULL,
+    spread REAL NOT NULL,
+    assumptions_version TEXT NOT NULL,
+    available_at REAL NOT NULL,
+    body TEXT NOT NULL,
+    UNIQUE(account_key, client_order_id, quote_key)
+);
+CREATE INDEX IF NOT EXISTS shadow_fills_ledger_idx
+    ON shadow_fills(account_key, available_at, fill_id);
+CREATE TABLE IF NOT EXISTS agent_mandates (
+    mandate_id TEXT NOT NULL,
+    account_scope TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    state TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    valid_from REAL NOT NULL,
+    valid_until REAL NOT NULL,
+    fingerprint TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY(mandate_id, revision)
+);
+CREATE INDEX IF NOT EXISTS agent_mandates_active_idx
+    ON agent_mandates(account_scope, environment, state, valid_from, valid_until);
+CREATE TABLE IF NOT EXISTS mandate_requests (
+    request_key TEXT PRIMARY KEY,
+    environment TEXT NOT NULL,
+    account_scope TEXT NOT NULL,
+    mandate_id TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    client_request_id TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    state TEXT NOT NULL,
+    notional REAL NOT NULL,
+    body TEXT NOT NULL,
+    UNIQUE(environment, account_scope, mandate_id, operation, client_request_id)
+);
+CREATE INDEX IF NOT EXISTS mandate_requests_budget_idx
+    ON mandate_requests(environment, account_scope, mandate_id, state);
+CREATE TABLE IF NOT EXISTS operator_leases (
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    token TEXT NOT NULL,
+    fencing_token INTEGER NOT NULL,
+    expires_at REAL NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY(scope_type, scope_id),
+    UNIQUE(lease_id)
+);
+CREATE TABLE IF NOT EXISTS operator_schedule_state (
+    scope_id TEXT PRIMARY KEY,
+    paused INTEGER NOT NULL DEFAULT 0,
+    pause_reason TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS operator_wake_runs (
+    run_id TEXT PRIMARY KEY,
+    scope_id TEXT NOT NULL,
+    mandate_id TEXT NOT NULL,
+    fencing_token INTEGER NOT NULL,
+    started_at REAL NOT NULL,
+    ended_at REAL NOT NULL,
+    status TEXT NOT NULL,
+    summary_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS operator_wake_scope_idx
+    ON operator_wake_runs(scope_id, started_at);
+CREATE TABLE IF NOT EXISTS provider_quota_windows (
+    provider TEXT NOT NULL,
+    window_id TEXT NOT NULL,
+    consumed_units INTEGER NOT NULL DEFAULT 0,
+    max_units INTEGER NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY(provider, window_id)
+);
 CREATE TABLE IF NOT EXISTS audit (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     at REAL NOT NULL,
@@ -307,6 +469,26 @@ class KillSwitchStatus(BaseModel):
     activated_by: str | None = None
 
 
+class DrawdownState(BaseModel):
+    """Peak equity for one account and mode, and whether new buys are halted."""
+
+    peak: float
+    equity: float
+    drawdown_pct: float
+    halted: bool
+    newly_halted: bool = False
+    usable: bool = True
+
+
+def _usable_equity(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value > 0)
+
+
+def _drawdown_pct(peak: float, equity: float) -> float:
+    return max(0.0, (peak - equity) / peak * 100)
+
+
 class ExecutionStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -335,6 +517,51 @@ class ExecutionStore:
                     ).fetchall()}
                     if "not_before" not in columns:
                         conn.execute("ALTER TABLE reanalysis_jobs ADD COLUMN not_before REAL")
+                    review_columns = {
+                        row[1] for row in conn.execute("PRAGMA table_info(review_events)").fetchall()
+                    }
+                    if "acknowledged_at" not in review_columns:
+                        conn.execute("ALTER TABLE review_events ADD COLUMN acknowledged_at REAL")
+                    if "acknowledged_by" not in review_columns:
+                        conn.execute("ALTER TABLE review_events ADD COLUMN acknowledged_by TEXT")
+                    shadow_account_columns = {
+                        row[1] for row in conn.execute(
+                            "PRAGMA table_info(shadow_accounts)"
+                        ).fetchall()
+                    }
+                    if "initial_cash" not in shadow_account_columns:
+                        conn.execute(
+                            "ALTER TABLE shadow_accounts ADD COLUMN initial_cash REAL NOT NULL DEFAULT 0"
+                        )
+                        conn.execute("UPDATE shadow_accounts SET initial_cash=cash")
+                    if "day_date" not in shadow_account_columns:
+                        conn.execute("ALTER TABLE shadow_accounts ADD COLUMN day_date TEXT")
+                    if "day_start_equity" not in shadow_account_columns:
+                        conn.execute("ALTER TABLE shadow_accounts ADD COLUMN day_start_equity REAL")
+                    mandate_keys = {
+                        row[1]: row[5] for row in conn.execute(
+                            "PRAGMA table_info(agent_mandates)"
+                        ).fetchall()
+                    }
+                    if (mandate_keys.get("mandate_id") == 1
+                            and mandate_keys.get("revision") == 0):
+                        conn.execute("ALTER TABLE agent_mandates RENAME TO agent_mandates_v1")
+                        conn.execute(
+                            "CREATE TABLE agent_mandates ("
+                            "mandate_id TEXT NOT NULL, account_scope TEXT NOT NULL, "
+                            "environment TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, "
+                            "valid_from REAL NOT NULL, valid_until REAL NOT NULL, fingerprint TEXT NOT NULL, "
+                            "body TEXT NOT NULL, PRIMARY KEY(mandate_id, revision))"
+                        )
+                        conn.execute(
+                            "INSERT INTO agent_mandates SELECT mandate_id, account_scope, environment, state, "
+                            "revision, valid_from, valid_until, fingerprint, body FROM agent_mandates_v1"
+                        )
+                        conn.execute("DROP TABLE agent_mandates_v1")
+                        conn.execute(
+                            "CREATE INDEX agent_mandates_active_idx ON agent_mandates "
+                            "(account_scope, environment, state, valid_from, valid_until)"
+                        )
                     conn.execute("COMMIT")
                 except BaseException:
                     conn.execute("ROLLBACK")
@@ -351,7 +578,25 @@ class ExecutionStore:
             yield conn
             conn.execute("COMMIT")
         except BaseException:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def read(self):
+        """Open a consistent read-only snapshot without reserving SQLite's writer slot."""
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("BEGIN")
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
@@ -360,7 +605,7 @@ class ExecutionStore:
     def _decision_scope(scope_type: str, scope_id: str, mode: str) -> tuple[str, str, str]:
         if scope_type not in {"account", "run"}:
             raise ValueError("decision journal scope_type must be account or run")
-        if mode not in {"live", "paper", "blind"}:
+        if mode not in {"live", "paper", "shadow", "blind"}:
             raise ValueError("decision journal mode is invalid")
         if not isinstance(scope_id, str) or not scope_id.strip() or len(scope_id) > 160:
             raise ValueError("decision journal scope_id is invalid")
@@ -395,6 +640,18 @@ class ExecutionStore:
         if decision_at > observed_at:
             raise ValueError("decision journal decision time cannot be after its creation time")
         event_id = f"decision:{decision_id}"
+        review_event_ids = record.get("review_event_ids", [])
+        if (not isinstance(review_event_ids, list) or len(review_event_ids) > 50
+                or any(not isinstance(item, str) or not item.strip() or len(item) > 160
+                       for item in review_event_ids)):
+            raise ValueError("decision journal review event ids are invalid")
+        review_event_ids = [item.strip() for item in review_event_ids]
+        if len(set(review_event_ids)) != len(review_event_ids):
+            raise ValueError("decision journal review event ids are invalid")
+        if "review_event_ids" in record:
+            record = {**record, "review_event_ids": review_event_ids}
+        if review_event_ids and (scope_type != "account" or mode == "blind"):
+            raise ValueError("review_event_unavailable")
         payload_json = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         if len(payload_json.encode("utf-8")) > 16000:
             raise ValueError("decision journal record exceeds the storage size limit")
@@ -408,12 +665,29 @@ class ExecutionStore:
                 if existing["payload_json"] != payload_json:
                     raise ValueError("decision_id already exists with different content")
                 return False
+            for review_id in review_event_ids:
+                review = conn.execute(
+                    "SELECT observed_at, expires_at, acknowledged_at, acknowledged_by FROM review_events "
+                    "WHERE account_key=? AND mode=? AND event_id=?",
+                    (scope_id, mode, review_id),
+                ).fetchone()
+                if (review is None or review["observed_at"] > observed_at
+                        or review["expires_at"] <= observed_at
+                        or review["acknowledged_at"] is not None
+                        or review["acknowledged_by"] not in (None, decision_id)):
+                    raise ValueError("review_event_unavailable")
             conn.execute(
                 "INSERT INTO decision_journal_events "
                 "(scope_type,scope_id,mode,decision_id,event_id,event_type,observed_at,payload_json) "
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (scope_type, scope_id, mode, decision_id, event_id, "decision", observed_at, payload_json),
             )
+            for review_id in review_event_ids:
+                conn.execute(
+                    "UPDATE review_events SET acknowledged_at=?, acknowledged_by=? "
+                    "WHERE account_key=? AND mode=? AND event_id=? AND acknowledged_at IS NULL",
+                    (observed_at, decision_id, scope_id, mode, review_id),
+                )
         return True
 
     def append_decision_outcome(self, scope_type: str, scope_id: str, mode: str,
@@ -460,7 +734,7 @@ class ExecutionStore:
         """Materialize immutable decisions plus only outcomes observed by ``as_of``."""
         scope_type, scope_id, mode = self._decision_scope(scope_type, scope_id, mode)
         cutoff = _journal_time(as_of)
-        with self.connect() as conn:
+        with self.read() as conn:
             rows = conn.execute(
                 "SELECT * FROM decision_journal_events WHERE scope_type=? AND scope_id=? AND mode=? "
                 "AND observed_at<=? ORDER BY observed_at,seq",
@@ -475,6 +749,648 @@ class ExecutionStore:
             elif row["event_type"] == "outcome" and row["decision_id"] in records:
                 records[row["decision_id"]]["outcome"] = json.loads(row["payload_json"])["outcome"]
         return sorted(records.values(), key=lambda item: (item["as_of"], item["decision_id"]), reverse=True)
+
+    def save_decision_evaluation_result(
+        self, scope_type: str, scope_id: str, mode: str, decision_id: str, result: dict,
+    ) -> bool:
+        """Store one immutable derived result; duplicate source evidence is idempotent."""
+        scope_type, scope_id, mode = self._decision_scope(scope_type, scope_id, mode)
+        if (scope_type != "account" or not isinstance(decision_id, str) or not decision_id.strip()
+                or not isinstance(result, dict) or result.get("decision_id") != decision_id):
+            raise ValueError("decision evaluation identity is invalid")
+        version = result.get("schema_version")
+        fingerprint = result.get("source_fingerprint")
+        available_raw = result.get("available_as_of")
+        environment = result.get("environment")
+        if (type(version) is not int or version < 1
+                or not isinstance(fingerprint, str) or len(fingerprint) != 64
+                or any(char not in "0123456789abcdef" for char in fingerprint)
+                or not isinstance(available_raw, str)
+                or environment not in {"live", "paper", "shadow", "blind"}
+                or (environment == "shadow" and (mode != "paper" or not scope_id.startswith("shadow:")))
+                or (environment == "live" and mode != "live")
+                or (environment == "blind" and mode != "blind")):
+            raise ValueError("decision evaluation provenance is invalid")
+        available = _journal_time(available_raw)
+        canonical = json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        if len(canonical.encode("utf-8")) > 16000:
+            raise ValueError("decision evaluation result exceeds the storage size limit")
+        with self.connect() as conn:
+            decision_row = conn.execute(
+                "SELECT payload_json FROM decision_journal_events WHERE scope_type=? AND scope_id=? "
+                "AND mode=? AND decision_id=? AND event_type='decision' ORDER BY seq DESC LIMIT 1",
+                (scope_type, scope_id, mode, decision_id),
+            ).fetchone()
+            if decision_row is None:
+                raise ValueError("decision evaluation result has no scoped decision")
+            decision = json.loads(decision_row["payload_json"])
+            if available < _journal_time(decision.get("as_of")):
+                raise ValueError("decision evaluation result predates its decision")
+            existing = conn.execute(
+                "SELECT payload_json FROM decision_evaluation_results WHERE scope_type=? AND scope_id=? "
+                "AND mode=? AND decision_id=? AND result_version=? AND source_fingerprint=?",
+                (scope_type, scope_id, mode, decision_id, version, fingerprint),
+            ).fetchone()
+            if existing is not None:
+                prior = json.loads(existing["payload_json"])
+                prior.pop("available_as_of", None)
+                candidate = dict(result)
+                candidate.pop("available_as_of", None)
+                if prior != candidate:
+                    raise ValueError("decision evaluation source fingerprint conflicts with stored result")
+                return False
+            conn.execute(
+                "INSERT INTO decision_evaluation_results "
+                "(scope_type,scope_id,mode,decision_id,result_version,source_fingerprint,available_at,payload_json) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (scope_type, scope_id, mode, decision_id, version, fingerprint, available, canonical),
+            )
+        return True
+
+    def list_decision_evaluation_results(
+        self, scope_type: str, scope_id: str, mode: str, *, as_of: str, limit: int = 100,
+    ) -> list[dict]:
+        """Return latest available stored results, scoped and bounded by decision count."""
+        scope_type, scope_id, mode = self._decision_scope(scope_type, scope_id, mode)
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("decision evaluation result limit must be between 1 and 500")
+        cutoff = _journal_time(as_of)
+        with self.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM decision_evaluation_results WHERE scope_type=? AND scope_id=? AND mode=? "
+                "AND available_at<=? ORDER BY available_at DESC, decision_id, result_version DESC",
+                (scope_type, scope_id, mode, cutoff),
+            ).fetchall()
+        latest = {}
+        for row in rows:
+            if row["decision_id"] in latest:
+                continue
+            result = json.loads(row["payload_json"])
+            result["available_as_of"] = datetime.fromtimestamp(
+                row["available_at"], timezone.utc,
+            ).isoformat().replace("+00:00", "Z")
+            latest[row["decision_id"]] = result
+            if len(latest) >= limit:
+                break
+        return list(latest.values())
+
+    def save_agent_mandate(self, mandate) -> bool:
+        """Store an owner-confirmed mandate with monotonic revisions."""
+        from tradingagents.execution.mandate import AgentMandate
+
+        if not isinstance(mandate, AgentMandate) or not mandate.owner_confirmed:
+            raise ValueError("only an owner-confirmed mandate may be stored")
+        body = mandate.model_dump_json()
+        fingerprint = mandate.fingerprint()
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT body FROM agent_mandates WHERE mandate_id=? ORDER BY revision DESC LIMIT 1",
+                (mandate.mandate_id,),
+            ).fetchone()
+            if row is not None:
+                current = AgentMandate.model_validate_json(row["body"])
+                if (current.account_scope != mandate.account_scope
+                        or current.environment != mandate.environment):
+                    raise ValueError("mandate identity cannot change account or environment")
+                if current.fingerprint() == fingerprint:
+                    return False
+                if mandate.revision != current.revision + 1:
+                    raise ValueError("mandate revision must advance exactly once")
+            elif mandate.revision != 1:
+                raise ValueError("new mandate must begin at revision 1")
+            conn.execute(
+                "INSERT INTO agent_mandates "
+                "(mandate_id, account_scope, environment, state, revision, valid_from, valid_until, fingerprint, body) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    mandate.mandate_id, mandate.account_scope, mandate.environment, mandate.state,
+                    mandate.revision, mandate.valid_from.timestamp(), mandate.valid_until.timestamp(),
+                    fingerprint, body,
+                ),
+            )
+        return True
+
+    def get_agent_mandate(self, mandate_id: str):
+        from tradingagents.execution.mandate import AgentMandate
+
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT body FROM agent_mandates WHERE mandate_id=? ORDER BY revision DESC LIMIT 1",
+                (mandate_id,),
+            ).fetchone()
+        return AgentMandate.model_validate_json(row["body"]) if row else None
+
+    def list_agent_mandates(self, account_scope: str | None = None):
+        from tradingagents.execution.mandate import AgentMandate
+
+        with self.read() as conn:
+            if account_scope is None:
+                rows = conn.execute(
+                    "SELECT m.body FROM agent_mandates m WHERE m.revision=(SELECT MAX(n.revision) "
+                    "FROM agent_mandates n WHERE n.mandate_id=m.mandate_id) "
+                    "ORDER BY m.account_scope, m.environment, m.mandate_id",
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT m.body FROM agent_mandates m WHERE m.account_scope=? AND m.revision=("
+                    "SELECT MAX(n.revision) FROM agent_mandates n WHERE n.mandate_id=m.mandate_id) "
+                    "ORDER BY m.environment, m.mandate_id", (account_scope,),
+                ).fetchall()
+        return [AgentMandate.model_validate_json(row["body"]) for row in rows]
+
+    def active_agent_mandate(self, account_scope: str, environment: str, *, now=None):
+        from tradingagents.execution.mandate import AgentMandate
+
+        instant = time.time() if now is None else float(now)
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT body FROM agent_mandates WHERE account_scope=? AND environment=? "
+                "AND state='active' AND valid_from<=? AND valid_until>? AND revision=("
+                "SELECT MAX(n.revision) FROM agent_mandates n WHERE n.mandate_id=agent_mandates.mandate_id) "
+                "ORDER BY revision DESC, valid_from DESC LIMIT 1",
+                (account_scope, environment, instant, instant),
+            ).fetchone()
+        return AgentMandate.model_validate_json(row["body"]) if row else None
+
+    def revoke_agent_mandate(self, mandate_id: str, *, account_scope: str) -> bool:
+        from tradingagents.execution.mandate import AgentMandate
+
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT body FROM agent_mandates WHERE mandate_id=? AND account_scope=? "
+                "ORDER BY revision DESC LIMIT 1",
+                (mandate_id, account_scope),
+            ).fetchone()
+            if row is None:
+                return False
+            current = AgentMandate.model_validate_json(row["body"])
+            if current.state == "revoked":
+                return False
+            updated = current.model_copy(update={"state": "revoked", "revision": current.revision + 1})
+            conn.execute(
+                "INSERT INTO agent_mandates "
+                "(mandate_id, account_scope, environment, state, revision, valid_from, valid_until, fingerprint, body) "
+                "VALUES (?, ?, ?, 'revoked', ?, ?, ?, ?, ?)",
+                (updated.mandate_id, updated.account_scope, updated.environment, updated.revision,
+                 updated.valid_from.timestamp(), updated.valid_until.timestamp(), updated.fingerprint(),
+                 updated.model_dump_json()),
+            )
+            return True
+
+    def reserve_mandate_request(
+        self,
+        *,
+        environment: str,
+        account_scope: str,
+        mandate_id: str,
+        operation: str,
+        client_request_id: str,
+        payload: dict,
+        notional: float,
+        now: float | None = None,
+    ) -> dict:
+        """Atomically bind idempotency key, decision, mandate revision and budget."""
+        from tradingagents.execution.mandate import (
+            canonical_request_fingerprint,
+            mandate_request_key,
+        )
+
+        if environment not in {"live", "paper", "shadow", "blind"}:
+            raise ValueError("mandate request environment is invalid")
+        if operation not in {"order", "cancel"}:
+            raise ValueError("mandate request operation is invalid")
+        if (not isinstance(account_scope, str) or not account_scope.strip()
+                or not isinstance(mandate_id, str) or not mandate_id.strip()):
+            raise ValueError("mandate request scope is invalid")
+        if (not isinstance(client_request_id, str) or not client_request_id.strip()
+                or len(client_request_id) > 128
+                or any(not (char.isalnum() or char in "._:-") for char in client_request_id)):
+            raise ValueError("client_request_id is invalid")
+        if (isinstance(notional, bool) or not isinstance(notional, (int, float))
+                or not math.isfinite(notional) or notional < 0):
+            raise ValueError("mandate request notional is invalid")
+        if not isinstance(payload, dict):
+            raise ValueError("mandate request payload must be an object")
+        fingerprint = canonical_request_fingerprint(payload)
+        request_key = mandate_request_key(
+            environment, account_scope, mandate_id, operation, client_request_id,
+        )
+        instant = time.time() if now is None else float(now)
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT payload_hash, body FROM mandate_requests WHERE request_key=?", (request_key,),
+            ).fetchone()
+            if existing is not None:
+                if existing["payload_hash"] != fingerprint:
+                    raise ValueError("client_request_id was reused with different order terms")
+                return {
+                    "request_key": request_key,
+                    "created": False,
+                    "payload_hash": fingerprint,
+                    **json.loads(existing["body"]),
+                }
+            mandate_row = conn.execute(
+                "SELECT body FROM agent_mandates WHERE mandate_id=? AND account_scope=? "
+                "AND environment=? AND state='active' AND valid_from<=? AND valid_until>? AND revision=("
+                "SELECT MAX(n.revision) FROM agent_mandates n WHERE n.mandate_id=agent_mandates.mandate_id)",
+                (mandate_id, account_scope, environment, instant, instant),
+            ).fetchone()
+            if mandate_row is None:
+                raise ValueError("active_mandate_unavailable")
+            mandate = json.loads(mandate_row["body"])
+            decision_id = payload.get("decision_id")
+            isin, exchange_id = payload.get("isin"), payload.get("exchange_id")
+            side = payload.get("side")
+            if not isinstance(decision_id, str) or not decision_id:
+                raise ValueError("decision_id is required for a mandated mutation")
+            if not isinstance(isin, str) or not isinstance(exchange_id, str):
+                raise ValueError("exact listing is required for a mandated mutation")
+            listing = any(
+                item["isin"] == isin and item["exchange_id"] == exchange_id
+                for item in mandate["universe"]
+            )
+            if not listing:
+                raise ValueError("listing_outside_mandate")
+            if operation == "order":
+                if mandate["tier"] == "analyze":
+                    raise PermissionError("agent tier does not permit order requests")
+                if side not in {"buy", "sell"}:
+                    raise ValueError("order side is invalid")
+            elif side not in {"buy", "sell"}:
+                raise ValueError("cancellation side is invalid")
+            decisions = conn.execute(
+                "SELECT payload_json FROM decision_journal_events WHERE scope_type='account' "
+                "AND scope_id=? AND mode=? AND decision_id=? AND event_type='decision' "
+                "ORDER BY seq DESC LIMIT 1",
+                (account_scope, environment, decision_id),
+            ).fetchone()
+            if decisions is None:
+                raise ValueError("decision_id is not recorded for this account and environment")
+            decision = json.loads(decisions["payload_json"])
+            if decision.get("action") != side:
+                raise ValueError("decision action does not authorize this request")
+            if not any(
+                row.get("isin") == isin and row.get("exchange_id") == exchange_id
+                for row in decision.get("instruments", [])
+            ):
+                raise ValueError("decision listing does not match the requested instrument")
+            if operation == "order":
+                rows = conn.execute(
+                    "SELECT COUNT(*) AS count, COALESCE(SUM(notional),0) AS notional "
+                    "FROM mandate_requests WHERE environment=? AND account_scope=? AND mandate_id=? "
+                    "AND operation='order' AND state NOT IN ('rejected','expired')",
+                    (environment, account_scope, mandate_id),
+                ).fetchone()
+                if rows["count"] >= mandate["max_orders_per_session"]:
+                    raise ValueError("mandate_order_budget_exhausted")
+                if rows["notional"] + notional > mandate["max_notional_per_session"]:
+                    raise ValueError("mandate_notional_budget_exhausted")
+            body = dict(payload)
+            body.update({
+                "mandate_id": mandate_id,
+                "mandate_revision": mandate["revision"],
+                "request_payload": dict(payload),
+                "operation": operation,
+                "state": "reserved",
+                "reserved_at": instant,
+                "notional": float(notional),
+            })
+            conn.execute(
+                "INSERT INTO mandate_requests "
+                "(request_key, environment, account_scope, mandate_id, operation, client_request_id, "
+                "payload_hash, state, notional, body) VALUES (?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)",
+                (request_key, environment, account_scope, mandate_id, operation, client_request_id,
+                 fingerprint, float(notional), json.dumps(body, sort_keys=True, separators=(",", ":"))),
+            )
+        return {"request_key": request_key, "created": True, "payload_hash": fingerprint, **body}
+
+    def update_mandate_request(
+        self, request_key: str, *, state: str, intent_id: str | None = None,
+        linked_request_id: str | None = None,
+    ) -> bool:
+        transitions = {
+            "reserved": {"reserved", "pending_approval", "submitted", "unknown", "rejected", "expired"},
+            "pending_approval": {"pending_approval", "submitted", "unknown", "rejected", "expired", "canceled"},
+            "submitted": {"submitted", "unknown", "filled", "partially_filled", "canceled", "rejected", "expired"},
+            "unknown": {"unknown", "pending_approval", "submitted", "filled", "partially_filled", "canceled", "rejected", "expired"},
+            "partially_filled": {"partially_filled", "filled", "canceled", "unknown"},
+            "filled": {"filled"},
+            "canceled": {"canceled"},
+            "rejected": {"rejected"},
+            "expired": {"expired"},
+        }
+        if state not in {
+            "reserved", "pending_approval", "submitted", "unknown", "rejected",
+            "expired", "canceled", "filled", "partially_filled",
+        }:
+            raise ValueError("mandate request state is invalid")
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT body FROM mandate_requests WHERE request_key=?", (request_key,),
+            ).fetchone()
+            if row is None:
+                return False
+            body = json.loads(row["body"])
+            if state not in transitions.get(body.get("state"), set()):
+                raise ValueError("mandate request state transition is invalid")
+            if intent_id is not None:
+                body["intent_id"] = intent_id
+            if linked_request_id is not None:
+                body["linked_request_id"] = linked_request_id
+            body["state"] = state
+            conn.execute(
+                "UPDATE mandate_requests SET state=?, body=? WHERE request_key=?",
+                (state, json.dumps(body, sort_keys=True, separators=(",", ":")), request_key),
+            )
+            return True
+
+    def get_mandate_request(
+        self, *, environment: str, account_scope: str, mandate_id: str,
+        operation: str, client_request_id: str,
+    ) -> dict | None:
+        from tradingagents.execution.mandate import mandate_request_key
+
+        request_key = mandate_request_key(
+            environment, account_scope, mandate_id, operation, client_request_id,
+        )
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT body FROM mandate_requests WHERE request_key=?", (request_key,),
+            ).fetchone()
+        return {"request_key": request_key, **json.loads(row["body"])} if row else None
+
+    def acquire_operator_lease(
+        self, *, scope_type: str, scope_id: str, holder: str, ttl_seconds: float,
+        now: float | None = None,
+    ) -> dict:
+        if scope_type not in {"account", "mandate"}:
+            raise ValueError("operator lease scope is invalid")
+        if (not isinstance(scope_id, str) or not scope_id.strip() or len(scope_id) > 160
+                or not isinstance(holder, str) or not holder.strip() or len(holder) > 160):
+            raise ValueError("operator lease scope or holder is invalid")
+        if (isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float))
+                or not math.isfinite(ttl_seconds) or not 1 <= ttl_seconds <= 3600):
+            raise ValueError("operator lease duration must be between 1 and 3600 seconds")
+        instant = time.time() if now is None else float(now)
+        lease_id, token = uuid.uuid4().hex, uuid.uuid4().hex
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM operator_leases WHERE scope_type=? AND scope_id=?",
+                (scope_type, scope_id),
+            ).fetchone()
+            if row is not None and row["expires_at"] > instant:
+                return {"acquired": False, "reason": "lease_held", "expires_at": row["expires_at"]}
+            fencing_token = int(row["fencing_token"]) + 1 if row is not None else 1
+            body = {
+                "scope_type": scope_type, "scope_id": scope_id,
+                "holder": holder.strip(), "lease_id": lease_id,
+                "fencing_token": fencing_token, "expires_at": instant + float(ttl_seconds),
+            }
+            conn.execute(
+                "INSERT INTO operator_leases "
+                "(scope_type, scope_id, lease_id, holder, token, fencing_token, expires_at, body) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(scope_type, scope_id) DO UPDATE SET lease_id=excluded.lease_id, "
+                "holder=excluded.holder, token=excluded.token, fencing_token=excluded.fencing_token, "
+                "expires_at=excluded.expires_at, body=excluded.body",
+                (scope_type, scope_id, lease_id, holder.strip(), token, fencing_token,
+                 body["expires_at"], json.dumps(body, sort_keys=True, separators=(",", ":"))),
+            )
+            return {"acquired": True, **body, "token": token}
+
+    def renew_operator_lease(
+        self, lease: dict, *, ttl_seconds: float, now: float | None = None,
+    ) -> bool:
+        instant = time.time() if now is None else float(now)
+        if (isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float))
+                or not math.isfinite(ttl_seconds) or not 1 <= ttl_seconds <= 3600):
+            raise ValueError("operator lease duration must be between 1 and 3600 seconds")
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM operator_leases WHERE scope_type=? AND scope_id=?",
+                (lease.get("scope_type"), lease.get("scope_id")),
+            ).fetchone()
+            if (row is None or row["lease_id"] != lease.get("lease_id")
+                    or row["token"] != lease.get("token")
+                    or row["fencing_token"] != lease.get("fencing_token")
+                    or row["expires_at"] <= instant):
+                return False
+            body = json.loads(row["body"])
+            body["expires_at"] = instant + float(ttl_seconds)
+            conn.execute(
+                "UPDATE operator_leases SET expires_at=?, body=? WHERE scope_type=? AND scope_id=? "
+                "AND lease_id=? AND fencing_token=?",
+                (body["expires_at"], json.dumps(body, sort_keys=True, separators=(",", ":")),
+                 row["scope_type"], row["scope_id"], row["lease_id"], row["fencing_token"]),
+            )
+            return True
+
+    def release_operator_lease(self, lease: dict) -> bool:
+        with self.connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM operator_leases WHERE scope_type=? AND scope_id=? AND lease_id=? "
+                "AND token=? AND fencing_token=?",
+                (lease.get("scope_type"), lease.get("scope_id"), lease.get("lease_id"),
+                 lease.get("token"), lease.get("fencing_token")),
+            )
+            return cursor.rowcount == 1
+
+    def operator_lease_is_current(self, lease: dict, *, now: float | None = None) -> bool:
+        """Check lease ID, secret token, fencing generation, and expiry atomically."""
+        instant = time.time() if now is None else float(now)
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM operator_leases WHERE scope_type=? AND scope_id=? AND lease_id=? "
+                "AND token=? AND fencing_token=? AND expires_at>?",
+                (lease.get("scope_type"), lease.get("scope_id"), lease.get("lease_id"),
+                 lease.get("token"), lease.get("fencing_token"), instant),
+            ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _operator_schedule_scope(scope_id: str) -> str:
+        if not isinstance(scope_id, str) or not scope_id.strip() or len(scope_id) > 160:
+            raise ValueError("operator schedule scope is invalid")
+        return scope_id.strip()
+
+    def operator_schedule_state(self, scope_id: str) -> dict:
+        scope_id = self._operator_schedule_scope(scope_id)
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM operator_schedule_state WHERE scope_id=?", (scope_id,),
+            ).fetchone()
+        if row is None:
+            return {
+                "scope_id": scope_id, "paused": False, "pause_reason": None,
+                "consecutive_failures": 0, "updated_at": None, "revision": 0,
+            }
+        state = dict(row)
+        state["paused"] = bool(state["paused"])
+        return state
+
+    def pause_operator_schedule(
+        self, scope_id: str, reason: str, *, now: float | None = None,
+    ) -> dict:
+        scope_id = self._operator_schedule_scope(scope_id)
+        if (not isinstance(reason, str) or not reason.strip() or len(reason) > 80
+                or not all(char.isalnum() or char in "._:-" for char in reason)):
+            raise ValueError("operator schedule pause reason is invalid")
+        instant = time.time() if now is None else float(now)
+        if not math.isfinite(instant) or instant < 0:
+            raise ValueError("operator schedule timestamp is invalid")
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO operator_schedule_state(scope_id,paused,pause_reason,"
+                "consecutive_failures,updated_at,revision) VALUES(?,1,?,0,?,1) "
+                "ON CONFLICT(scope_id) DO UPDATE SET paused=1,pause_reason=excluded.pause_reason,"
+                "updated_at=excluded.updated_at,revision=operator_schedule_state.revision+1",
+                (scope_id, reason.strip(), instant),
+            )
+        return self.operator_schedule_state(scope_id)
+
+    def resume_operator_schedule(
+        self, scope_id: str, *, owner_confirmed: bool, now: float | None = None,
+    ) -> dict:
+        scope_id = self._operator_schedule_scope(scope_id)
+        if owner_confirmed is not True:
+            raise PermissionError("owner confirmation is required to resume an operator schedule")
+        instant = time.time() if now is None else float(now)
+        if not math.isfinite(instant) or instant < 0:
+            raise ValueError("operator schedule timestamp is invalid")
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO operator_schedule_state(scope_id,paused,pause_reason,"
+                "consecutive_failures,updated_at,revision) VALUES(?,0,NULL,0,?,1) "
+                "ON CONFLICT(scope_id) DO UPDATE SET paused=0,pause_reason=NULL,"
+                "consecutive_failures=0,updated_at=excluded.updated_at,"
+                "revision=operator_schedule_state.revision+1",
+                (scope_id, instant),
+            )
+        return self.operator_schedule_state(scope_id)
+
+    def record_operator_wake_failure(
+        self, scope_id: str, reason: str, *, pause_after: int = 3,
+        force_pause: bool = False, now: float | None = None,
+    ) -> dict:
+        scope_id = self._operator_schedule_scope(scope_id)
+        if type(pause_after) is not int or pause_after < 1:
+            raise ValueError("operator schedule failure threshold is invalid")
+        if (not isinstance(reason, str) or not reason.strip() or len(reason) > 80
+                or not all(char.isalnum() or char in "._:-" for char in reason)):
+            raise ValueError("operator wake failure reason is invalid")
+        if type(force_pause) is not bool:
+            raise ValueError("operator schedule force-pause flag is invalid")
+        instant = time.time() if now is None else float(now)
+        if not math.isfinite(instant) or instant < 0:
+            raise ValueError("operator schedule timestamp is invalid")
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT consecutive_failures,revision FROM operator_schedule_state WHERE scope_id=?",
+                (scope_id,),
+            ).fetchone()
+            failures = (int(row["consecutive_failures"]) if row else 0) + 1
+            paused = force_pause or failures >= pause_after
+            revision = int(row["revision"]) + 1 if row else 1
+            conn.execute(
+                "INSERT INTO operator_schedule_state(scope_id,paused,pause_reason,"
+                "consecutive_failures,updated_at,revision) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(scope_id) DO UPDATE SET paused=excluded.paused,"
+                "pause_reason=CASE WHEN excluded.paused=1 THEN excluded.pause_reason ELSE NULL END,"
+                "consecutive_failures=excluded.consecutive_failures,"
+                "updated_at=excluded.updated_at,revision=excluded.revision",
+                (scope_id, int(paused), reason.strip() if paused else None, failures, instant, revision),
+            )
+        return self.operator_schedule_state(scope_id)
+
+    def record_operator_wake_success(self, scope_id: str, *, now: float | None = None) -> dict:
+        scope_id = self._operator_schedule_scope(scope_id)
+        instant = time.time() if now is None else float(now)
+        if not math.isfinite(instant) or instant < 0:
+            raise ValueError("operator schedule timestamp is invalid")
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT paused,revision FROM operator_schedule_state WHERE scope_id=?",
+                (scope_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO operator_schedule_state(scope_id,paused,pause_reason,"
+                    "consecutive_failures,updated_at,revision) VALUES(?,0,NULL,0,?,1)",
+                    (scope_id, instant),
+                )
+            elif not row["paused"]:
+                conn.execute(
+                    "UPDATE operator_schedule_state SET consecutive_failures=0,updated_at=?,"
+                    "revision=revision+1 WHERE scope_id=? AND paused=0",
+                    (instant, scope_id),
+                )
+        return self.operator_schedule_state(scope_id)
+
+    def consume_provider_quota(
+        self, provider: str, window_id: str, units: int, max_units: int,
+        *, now: float | None = None,
+    ) -> dict:
+        """Atomically coordinate provider usage across processes and client carriers."""
+        for value, label in ((provider, "provider"), (window_id, "window")):
+            if (not isinstance(value, str) or not value.strip() or len(value) > 80
+                    or not all(char.isalnum() or char in "._:-" for char in value)):
+                raise ValueError(f"provider quota {label} is invalid")
+        if type(units) is not int or units < 0 or type(max_units) is not int or max_units < 1:
+            raise ValueError("provider quota units are invalid")
+        instant = time.time() if now is None else float(now)
+        if not math.isfinite(instant) or instant < 0:
+            raise ValueError("provider quota timestamp is invalid")
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT consumed_units,max_units FROM provider_quota_windows "
+                "WHERE provider=? AND window_id=?", (provider, window_id),
+            ).fetchone()
+            consumed = int(row["consumed_units"]) if row else 0
+            limit = int(row["max_units"]) if row else max_units
+            if row is not None and limit != max_units:
+                raise ValueError("provider quota limit changed within an active window")
+            if consumed + units > limit:
+                return {"allowed": False, "consumed_units": consumed, "max_units": limit}
+            consumed += units
+            conn.execute(
+                "INSERT INTO provider_quota_windows(provider,window_id,consumed_units,max_units,updated_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(provider,window_id) DO UPDATE SET "
+                "consumed_units=excluded.consumed_units,updated_at=excluded.updated_at",
+                (provider, window_id, consumed, limit, instant),
+            )
+        return {"allowed": True, "consumed_units": consumed, "max_units": limit}
+
+    def record_operator_wake_run(self, record: dict) -> bool:
+        required = {
+            "run_id", "scope_id", "mandate_id", "fencing_token", "started_at",
+            "ended_at", "status", "summary",
+        }
+        if not isinstance(record, dict) or set(record) != required:
+            raise ValueError("operator wake run record is invalid")
+        for key in ("run_id", "scope_id", "mandate_id", "status"):
+            value = record[key]
+            if not isinstance(value, str) or not value.strip() or len(value) > 160:
+                raise ValueError("operator wake run identity is invalid")
+        if (type(record["fencing_token"]) is not int or record["fencing_token"] < 1
+                or not isinstance(record["summary"], dict)):
+            raise ValueError("operator wake run fence or summary is invalid")
+        started, ended = record["started_at"], record["ended_at"]
+        if (any(isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0 for value in (started, ended))
+                or ended < started):
+            raise ValueError("operator wake run timestamps are invalid")
+        encoded = json.dumps(record["summary"], sort_keys=True, separators=(",", ":"), allow_nan=False)
+        with self.connect() as conn:
+            try:
+                conn.execute(
+                    "INSERT INTO operator_wake_runs(run_id,scope_id,mandate_id,fencing_token,"
+                    "started_at,ended_at,status,summary_json) VALUES(?,?,?,?,?,?,?,?)",
+                    (record["run_id"], record["scope_id"], record["mandate_id"],
+                     record["fencing_token"], started, ended, record["status"], encoded),
+                )
+            except sqlite3.IntegrityError:
+                return False
+        return True
 
     _EXIT_IMMUTABLE = (
         'exit_id', 'account_key', 'mode', 'intent_id', 'client_order_id', 'run_id',
@@ -1042,13 +1958,13 @@ class ExecutionStore:
             )
 
     def get_intent(self, intent_id: str) -> OrderIntent | None:
-        with self.connect() as conn:
+        with self.read() as conn:
             row = conn.execute("SELECT state, body FROM intents WHERE intent_id = ?",
                                (intent_id,)).fetchone()
         return self._row_to_intent(row)
 
     def find_by_client_order_id(self, client_order_id: str) -> OrderIntent | None:
-        with self.connect() as conn:
+        with self.read() as conn:
             row = conn.execute("SELECT state, body FROM intents WHERE client_order_id = ?",
                                (client_order_id,)).fetchone()
         return self._row_to_intent(row)
@@ -1379,6 +2295,83 @@ class ExecutionStore:
         with self.connect() as conn:
             conn.execute("UPDATE kill_switch SET active = 0 WHERE id = 1")
 
+    # --- equity peak and drawdown halt --------------------------------------
+    # The halt blocks new buys only. It is separate from the kill switch,
+    # which rejects every order and would stop positions from being reduced.
+
+    @staticmethod
+    def _drawdown_row(row, *, newly_halted: bool = False, usable: bool = True) -> DrawdownState:
+        return DrawdownState(
+            peak=row["peak"], equity=row["last_equity"],
+            drawdown_pct=_drawdown_pct(row["peak"], row["last_equity"]),
+            halted=bool(row["halted"]), newly_halted=newly_halted, usable=usable,
+        )
+
+    def observe_equity(self, account_key: str, mode: str, equity, limit_pct: float) -> DrawdownState:
+        """Raise the peak on a valid reading and halt once the drawdown reaches the limit.
+
+        Peak update and halt decision share one transaction, so parallel runs
+        for different tickers see one consistent peak. An unusable reading
+        changes nothing; the returned state has ``usable=False`` and shows the
+        stored record (zeros when the account has none yet).
+        """
+        usable = _usable_equity(equity)
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM equity_peaks WHERE account_key = ? AND mode = ?",
+                               (account_key, mode)).fetchone()
+            if not usable:
+                if row is None:
+                    return DrawdownState(peak=0.0, equity=0.0, drawdown_pct=0.0,
+                                         halted=False, usable=False)
+                return self._drawdown_row(row, usable=False)
+            now = time.time()
+            peak = max(float(equity), row["peak"]) if row is not None else float(equity)
+            drawdown = _drawdown_pct(peak, float(equity))
+            was_halted = bool(row["halted"]) if row is not None else False
+            halted = was_halted or drawdown >= limit_pct
+            newly = halted and not was_halted
+            conn.execute(
+                "INSERT INTO equity_peaks (account_key, mode, peak, last_equity, halted, halted_at, "
+                "halt_drawdown_pct, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(account_key, mode) DO UPDATE SET peak = excluded.peak, "
+                "last_equity = excluded.last_equity, halted = excluded.halted, "
+                "halted_at = COALESCE(equity_peaks.halted_at, excluded.halted_at), "
+                "halt_drawdown_pct = COALESCE(equity_peaks.halt_drawdown_pct, excluded.halt_drawdown_pct), "
+                "updated_at = excluded.updated_at",
+                (account_key, mode, peak, float(equity), int(halted),
+                 now if newly else None, drawdown if newly else None, now),
+            )
+        return DrawdownState(peak=peak, equity=float(equity), drawdown_pct=drawdown,
+                             halted=halted, newly_halted=newly)
+
+    def drawdown_state(self, account_key: str, mode: str) -> DrawdownState | None:
+        with self.read() as conn:
+            row = conn.execute("SELECT * FROM equity_peaks WHERE account_key = ? AND mode = ?",
+                               (account_key, mode)).fetchone()
+        return None if row is None else self._drawdown_row(row)
+
+    def list_drawdown_states(self) -> list[tuple[str, str, DrawdownState]]:
+        with self.read() as conn:
+            rows = conn.execute("SELECT * FROM equity_peaks ORDER BY account_key, mode").fetchall()
+        return [(row["account_key"], row["mode"], self._drawdown_row(row)) for row in rows]
+
+    def reset_equity_peak(self, account_key: str, mode: str, equity) -> tuple[float | None, float]:
+        """Set the peak to ``equity`` and clear the halt. Returns (old peak, new peak)."""
+        if not _usable_equity(equity):
+            raise ValueError("equity must be a finite number greater than zero")
+        with self.connect() as conn:
+            row = conn.execute("SELECT peak FROM equity_peaks WHERE account_key = ? AND mode = ?",
+                               (account_key, mode)).fetchone()
+            conn.execute(
+                "INSERT INTO equity_peaks (account_key, mode, peak, last_equity, halted, updated_at) "
+                "VALUES (?, ?, ?, ?, 0, ?) "
+                "ON CONFLICT(account_key, mode) DO UPDATE SET peak = excluded.peak, "
+                "last_equity = excluded.last_equity, halted = 0, halted_at = NULL, "
+                "halt_drawdown_pct = NULL, updated_at = excluded.updated_at",
+                (account_key, mode, float(equity), float(equity), time.time()),
+            )
+        return (None if row is None else row["peak"]), float(equity)
+
     # --- lease -------------------------------------------------------------
 
     def acquire_lease(self, holder: str, ttl_seconds: float) -> bool:
@@ -1437,7 +2430,7 @@ class ExecutionStore:
             self.release_lease(owner)
 
     @contextmanager
-    def execution_lock(self, timeout: float | None = None):
+    def execution_lock(self, timeout: float | None = None, *, on_wait=None):
         """Serialize gate/snapshot/send across processes without holding SQLite.
 
         OS locks release on process exit, including crashes. Canonical database
@@ -1448,16 +2441,28 @@ class ExecutionStore:
         if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                                     or not math.isfinite(timeout) or timeout < 0):
             raise ValueError("execution lock timeout must be finite and non-negative")
+        if on_wait is not None and not callable(on_wait):
+            raise ValueError("execution lock wait observer must be callable")
+        started = time.monotonic()
+        contended = False
         deadline = None if timeout is None else time.monotonic() + timeout
 
         def wait_or_timeout():
+            nonlocal contended
+            contended = True
             if deadline is None:
                 time.sleep(0.05)
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                report_wait()
                 raise TimeoutError("execution lock busy")
             time.sleep(min(0.05, remaining))
+
+        def report_wait():
+            if contended and on_wait is not None:
+                with suppress(Exception):
+                    on_wait(max(0.0, time.monotonic() - started))
 
         lock_path = Path(str(self.path.resolve()) + ".execution.lock")
         with lock_path.open("a+b") as handle:
@@ -1479,9 +2484,10 @@ class ExecutionStore:
                 finally:
                     handle.seek(0)
                     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    report_wait()
             else:
                 import fcntl
-                if deadline is None:
+                if deadline is None and on_wait is None:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
                 else:
                     while True:
@@ -1494,6 +2500,7 @@ class ExecutionStore:
                     yield
                 finally:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    report_wait()
 
     def release_lease(self, holder: str) -> None:
         with self.connect() as conn:
@@ -1981,6 +2988,91 @@ class ExecutionStore:
 
     # --- event-triggered reanalysis queue ---------------------------------
 
+    def record_review_event(self, *, account_key: str, mode: str, event_id: str,
+                            isin: str, exchange_id: str, reason: str,
+                            observed_at: float, expires_at: float) -> bool:
+        """Append one immutable scoped review event; stable duplicate IDs preserve first observation."""
+        if not isinstance(account_key, str) or not account_key.strip() or len(account_key) > 160:
+            raise ValueError("review event account key is invalid")
+        if mode not in {"live", "paper", "shadow"}:
+            raise ValueError("review event mode is invalid")
+        if not isinstance(event_id, str) or not event_id.strip() or len(event_id) > 160:
+            raise ValueError("review event id is invalid")
+        from tradingagents.execution.broker.traderepublic.models import valid_isin
+
+        if not isinstance(isin, str) or not valid_isin(isin.strip().upper()):
+            raise ValueError("review event ISIN is invalid")
+        if (not isinstance(exchange_id, str) or not exchange_id.strip()
+                or not exchange_id.strip().isalnum() or len(exchange_id.strip()) > 8):
+            raise ValueError("review event exchange id is invalid")
+        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+            raise ValueError("review event reason is invalid")
+        observed = self._event_time("review observed_at", observed_at)
+        expiry = self._event_time("review expires_at", expires_at)
+        if expiry <= observed:
+            raise ValueError("review event expiry must follow observation")
+        account_key = account_key.strip()
+        mode = mode.strip()
+        event_id = event_id.strip()
+        payload = {
+            "event_id": event_id,
+            "account_scope": account_key,
+            "isin": isin.strip().upper(),
+            "exchange_id": exchange_id.strip().upper(),
+            "reason": reason.strip(),
+            "observed_at": datetime.fromtimestamp(observed, timezone.utc).isoformat(),
+            "expires_at": datetime.fromtimestamp(expiry, timezone.utc).isoformat(),
+        }
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT body FROM review_events WHERE account_key=? AND mode=? AND event_id=?",
+                (account_key, mode, event_id),
+            ).fetchone()
+            if row is not None:
+                previous = json.loads(row["body"])
+                if any(previous.get(key) != payload.get(key) for key in (
+                    "event_id", "account_scope", "isin", "exchange_id", "reason",
+                )):
+                    raise ValueError("review event id already exists with different content")
+                return False
+            conn.execute(
+                "INSERT INTO review_events(account_key,mode,event_id,isin,exchange_id,reason,"
+                "observed_at,expires_at,body) VALUES(?,?,?,?,?,?,?,?,?)",
+                (account_key, mode, event_id, payload["isin"], payload["exchange_id"],
+                 payload["reason"], observed, expiry, body),
+            )
+        return True
+
+    def list_review_events(self, account_key: str, mode: str, *, now: float) -> list[dict]:
+        """Read unexpired review events without claiming or acknowledging them."""
+        if not isinstance(account_key, str) or not account_key.strip() or len(account_key) > 160:
+            raise ValueError("review event account key is invalid")
+        if mode not in {"live", "paper", "shadow"}:
+            raise ValueError("review event mode is invalid")
+        instant = self._event_time("review read time", now)
+        with self.read() as conn:
+            rows = conn.execute(
+                "SELECT body FROM review_events WHERE account_key=? AND mode=? AND expires_at>? "
+                "AND acknowledged_at IS NULL "
+                "ORDER BY observed_at,event_id LIMIT 1000",
+                (account_key.strip(), mode, instant),
+            ).fetchall()
+        return [json.loads(row["body"]) for row in rows]
+
+    def get_review_event(self, account_key: str, mode: str, event_id: str) -> dict | None:
+        """Read one durable event, including expired or acknowledged events."""
+        if (not isinstance(account_key, str) or not account_key.strip() or len(account_key) > 160
+                or mode not in {"live", "paper", "shadow"}
+                or not isinstance(event_id, str) or not event_id.strip() or len(event_id) > 160):
+            raise ValueError("review event identity is invalid")
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT body FROM review_events WHERE account_key=? AND mode=? AND event_id=?",
+                (account_key.strip(), mode, event_id.strip()),
+            ).fetchone()
+        return json.loads(row["body"]) if row is not None else None
+
     @staticmethod
     def _event_time(name: str, value: float) -> float:
         if (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -2312,3 +3404,35 @@ class ExecutionStore:
                  _digest(prev_hash, audit_at, "event_reanalysis_armed", None, payload_json)),
             )
         return armed_at, True
+
+    def arm_review_event_monitoring(
+        self, account_key: str, mode: str, *, started_at: float,
+    ) -> tuple[float, bool]:
+        """Persist the no-backfill baseline for external review-event discovery."""
+        account_key, mode = self._watch_identity(account_key, mode)
+        started_at = self._event_time("review monitor start time", started_at)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT armed_at FROM event_reanalysis_state WHERE account_key=? AND mode=?",
+                (account_key, mode),
+            ).fetchone()
+            if row is not None:
+                return float(row["armed_at"]), False
+            conn.execute(
+                "INSERT INTO event_reanalysis_state(account_key, mode, armed_at) VALUES (?, ?, ?)",
+                (account_key, mode, started_at),
+            )
+            payload_json = json.dumps({
+                "account_key": account_key, "mode": mode, "started_at": started_at,
+            }, sort_keys=True, default=str)
+            latest = conn.execute("SELECT hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
+            prev_hash = latest["hash"] if latest else _GENESIS
+            audit_at = time.time()
+            event_type = "review_event_monitor_armed"
+            conn.execute(
+                "INSERT INTO audit(at, type, intent_id, payload_json, prev_hash, hash) "
+                "VALUES (?, ?, NULL, ?, ?, ?)",
+                (audit_at, event_type, payload_json, prev_hash,
+                 _digest(prev_hash, audit_at, event_type, None, payload_json)),
+            )
+        return started_at, True

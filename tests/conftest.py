@@ -1,25 +1,13 @@
 """Shared pytest fixtures that prevent CI hangs when API keys are absent."""
 
 import os
-from unittest.mock import MagicMock, patch
 
 import pytest
 
 
 def _blank_settings_overlay():
-    """Blank every TRADINGAGENTS_* setting before the package is imported.
-
-    The package loads .env on import and folds these variables into
-    DEFAULT_CONFIG, so a contributor's own settings would become the defaults
-    the suite asserts on. A blank value is still present, so load_dotenv leaves
-    it alone, and the overlay reads it as unset. Tests of the overlay set their own.
-    """
-    from dotenv import dotenv_values, find_dotenv
-
-    names = set(os.environ)
-    for filename in (".env", ".env.enterprise"):
-        names |= set(dotenv_values(find_dotenv(filename, usecwd=True)))
-    for name in names:
+    """Blank inherited settings; the runtime must never load dotenv files."""
+    for name in set(os.environ):
         if name.startswith("TRADINGAGENTS_"):
             os.environ[name] = ""
 
@@ -80,14 +68,3 @@ def _isolate_config(tmp_path_factory):
     config_module._config["data_cache_dir"] = str(tmp_path_factory.mktemp("data_cache"))
     yield
     config_module._config = copy.deepcopy(default_config.DEFAULT_CONFIG)
-
-
-@pytest.fixture()
-def mock_llm_client():
-    client = MagicMock()
-    client.get_llm.return_value = MagicMock()
-    with patch(
-        "tradingagents.llm_clients.factory.create_llm_client",
-        return_value=client,
-    ):
-        yield client

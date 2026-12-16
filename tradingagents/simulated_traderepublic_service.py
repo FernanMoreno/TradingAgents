@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from tradingagents.dataflows.traderepublic_market_data import (
     calculate_indicators,
+    candle_coverage,
     candles_to_frame,
 )
 from tradingagents.evaluation.decision_context import (
@@ -42,6 +43,7 @@ from tradingagents.research.models import (
     ResearchCoverageGap,
     ResearchItem,
 )
+from tradingagents.research.provenance import enrich_research_provenance, unique_source_items
 from tradingagents.simulation.scenario import Instrument, Scenario, SimulationError, load_scenario
 
 _CENT = Decimal("0.01")
@@ -349,7 +351,10 @@ class SimulatedTradeRepublicService:
                     records[decision_id]["outcome"] = outcome
         return sorted(records.values(), key=lambda item: (item["as_of"], item["decision_id"]), reverse=True)
 
-    def decision_context(self, candidate_isins: list[str] | None = None) -> dict[str, Any]:
+    def decision_context(
+        self, candidate_isins: list[str] | None = None,
+        client_request_id: str | None = None, mandate_id: str | None = None,
+    ) -> dict[str, Any]:
         """Return current account truth and bounded prior decision records."""
         account = self.account_snapshot()
         candidate_briefs = []
@@ -389,6 +394,8 @@ class SimulatedTradeRepublicService:
         context["coverage_note"] = (
             "Candidate research is requested separately; prior records are limited to this run."
         )
+        context["active_mandate"] = None
+        context["request_status"] = None
         return context
 
     def record_decision(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -397,6 +404,8 @@ class SimulatedTradeRepublicService:
             supplied = DecisionRecordInput.model_validate(record)
         except ValidationError as exc:
             raise ValueError(f"invalid decision record ({len(exc.errors())} fields)") from None
+        if supplied.review_event_ids:
+            raise ValueError("review_event_unavailable")
         validated = DecisionMemoryRecord(
             **supplied.model_dump(),
             as_of=self._as_of,
@@ -410,7 +419,11 @@ class SimulatedTradeRepublicService:
             "observed_at": self._as_of.isoformat().replace("+00:00", "Z"),
             "record": saved,
         })
-        return {"recorded": recorded, "decision_id": validated.decision_id}
+        return {
+            "recorded": recorded,
+            "decision_id": validated.decision_id,
+            "acknowledged_event_ids": [],
+        }
 
     def record_decision_outcome(self, decision_id: str, outcome: str) -> dict[str, Any]:
         allowed = {"pending", "filled", "partially_filled", "expired", "canceled", "rejected", "unknown"}
@@ -608,6 +621,114 @@ class SimulatedTradeRepublicService:
         _symbol, instrument, identity = self._resolve(isin, exchange_id)
         return self._quote_values(instrument, identity)
 
+    def market_snapshot(self, listings: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        if listings is None:
+            selected = [
+                (symbol, instrument, self._identity_by_symbol[symbol])
+                for symbol, instrument in sorted(self.scenario.instruments.items())
+            ]
+        else:
+            if not isinstance(listings, list) or len(listings) > 50:
+                raise ValueError("listing count exceeds the stream limit")
+            selected = []
+            for listing in listings:
+                if not isinstance(listing, dict):
+                    raise ValueError("listing identity must include ISIN and exchange id")
+                symbol, instrument, identity = self._resolve(
+                    listing.get("isin"), listing.get("exchange_id")
+                )
+                selected.append((symbol, instrument, identity))
+        observed_at = self._as_of.isoformat()
+        quotes = []
+        for _symbol, instrument, identity in selected:
+            quote = self._quote_model(instrument, identity)
+            quotes.append({
+                "isin": identity.isin,
+                "exchange_id": identity.exchange_id,
+                "currency": identity.currency,
+                "bid": float(quote.bid),
+                "ask": float(quote.ask),
+                "last": float(quote.last) if quote.last is not None else None,
+                "observed_at": quote.observed_at.isoformat(),
+                "fresh": quote.observed_at == self._last_bar(instrument).when,
+            })
+        orders = self.orders(include_terminated=True)
+        account = self.account_snapshot()
+        return {
+            "source": self.source,
+            "account_scope": account.get("account_key"),
+            "quotes": quotes,
+            "account": {
+                "value": account,
+                "observed_at": observed_at,
+                "fresh": True,
+            },
+            "orders": {"value": orders, "observed_at": observed_at, "fresh": True},
+            "stream": {
+                "connected": True,
+                "generation": 1,
+                "last_frame_at": observed_at,
+                "replay": True,
+            },
+        }
+
+    def wait_for_trigger(
+        self, conditions: list[dict[str, Any]], timeout_seconds: float
+    ) -> dict[str, Any]:
+        from tradingagents.traderepublic_triggers import (
+            MAX_TRIGGER_WAIT_SECONDS,
+            normalize_trigger_conditions,
+        )
+
+        normalized = normalize_trigger_conditions(conditions)
+        if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
+                or not 0 < timeout_seconds <= MAX_TRIGGER_WAIT_SECONDS):
+            raise ValueError("timeout_seconds exceeds the configured server cap")
+        for condition in normalized:
+            kind = condition["kind"]
+            if kind == "review_pending":
+                raise ValueError("review_pending event source is unavailable")
+            if kind in {"price_above", "price_below", "bid_below_stop_buffer", "quote_stale"}:
+                try:
+                    row = self.quote(condition["isin"], condition["exchange_id"])
+                except ValueError:
+                    continue
+                bid, ask = float(row["bid"]), float(row["ask"])
+                last = float(row["last"]) if row.get("last") is not None else None
+                matched = (
+                    kind == "price_above" and ask >= condition.get("price", float("inf"))
+                    or kind == "price_below" and last is not None and last <= condition.get("price", float("-inf"))
+                    or kind == "bid_below_stop_buffer" and bid <= condition.get("price", float("-inf"))
+                )
+                if matched:
+                    return {
+                        "status": "triggered",
+                        "trigger_id": uuid4().hex,
+                        "kind": kind,
+                        "isin": condition["isin"],
+                        "exchange_id": condition["exchange_id"],
+                        "price": ask if kind == "price_above" else bid,
+                        "observed_at": row["observed_at"],
+                    }
+            elif kind == "order_terminal":
+                order = next((
+                    item for item in self.orders(include_terminated=True)
+                    if item.get("order_id") == condition["order_id"]
+                ), None)
+                if order is not None and order.get("status") in {
+                    "filled", "cancelled", "rejected", "expired",
+                }:
+                    return {
+                        "status": "triggered", "trigger_id": uuid4().hex,
+                        "kind": kind, "order_id": condition["order_id"],
+                        "status_after": order["status"], "observed_at": self._as_of.isoformat(),
+                    }
+        return {
+            "status": "timeout",
+            "observed_at": self._as_of.isoformat(),
+            "reason": "no_future_replay_frames",
+        }
+
     @staticmethod
     def _range_start(range_: str, end: datetime) -> datetime | None:
         days = {"1d": 1, "5d": 5, "1m": 31, "3m": 92, "1y": 366, "5y": 1827}
@@ -642,6 +763,9 @@ class SimulatedTradeRepublicService:
     ) -> dict[str, Any]:
         _symbol, instrument, identity = self._resolve(isin, exchange_id)
         candles = self._selected_candles(instrument, range_)
+        frame = candles_to_frame(
+            identity, candles, decision_cutoff=self._as_of, requested_range=range_,
+        )
         result = {
             "instrument": self._identity_values(identity),
             "source": self.source,
@@ -650,6 +774,8 @@ class SimulatedTradeRepublicService:
             "as_of": candles[-1].timestamp.isoformat(),
             "candles": [_json(candle) for candle in candles],
             "count": len(candles),
+            "data_timestamp": candles[-1].timestamp.isoformat(),
+            "coverage": candle_coverage(frame, range_),
         }
         return result
 
@@ -663,9 +789,13 @@ class SimulatedTradeRepublicService:
     ) -> dict[str, Any]:
         _symbol, instrument, identity = self._resolve(isin, exchange_id)
         candles = self._selected_candles(instrument, range_)
-        frame = candles_to_frame(identity, candles)
+        frame = candles_to_frame(
+            identity, candles, decision_cutoff=self._as_of, requested_range=range_,
+        )
         frame.attrs["source"] = self.source
-        result = calculate_indicators(frame, indicators)
+        result = calculate_indicators(
+            frame, indicators, decision_cutoff=self._as_of, requested_range=range_,
+        )
         result["calculated_at"] = self._as_of.isoformat()
         result.update({
             "requested_range": range_,
@@ -687,12 +817,17 @@ class SimulatedTradeRepublicService:
         return provider_name, source
 
     def _research_item(self, item) -> dict[str, Any]:
-        provider, source_name = self._research_provenance(item.provider, item.provider)
+        provider, source_name = self._research_provenance(
+            item.provider, item.source_name or item.provider
+        )
         result = {
             "title": item.title,
             "summary": item.summary,
             "publisher": source_name,
+            "source_name": source_name,
             "url": item.url,
+            "instrument_isin": item.instrument_isin,
+            "exchange_id": item.exchange_id,
             "published_at": item.published_at.isoformat() if item.published_at else None,
             "observed_at": item.observed_at.isoformat() if item.observed_at else None,
             "retrieved_at": item.retrieved_at.isoformat() if item.retrieved_at else None,
@@ -764,7 +899,40 @@ class SimulatedTradeRepublicService:
                 continue
             items.append(self._research_item(record))
         items.sort(key=lambda row: row["published_at"] or "", reverse=True)
-        items = items[:limit]
+        evidence_pairs = []
+        for row in items:
+            try:
+                evidence_pairs.append((row, ResearchItem(
+                    instrument_isin=row.get("instrument_isin"),
+                    exchange_id=row.get("exchange_id"),
+                    provider=row.get("provider") or "unknown",
+                    source_name=row.get("source_name") or row.get("provider") or "unknown",
+                    source_url=row.get("url") or None,
+                    retrieved_at=row.get("retrieved_at") or self._as_of,
+                    observed_at=row.get("observed_at"),
+                    published_at=row.get("published_at"),
+                    kind="news",
+                    content={key: row[key] for key in ("title", "summary", "payload") if row.get(key) is not None},
+                    vintage=row.get("vintage") or "unknown",
+                    status="available" if row.get("published_at") else "partial",
+                )))
+            except Exception:
+                continue
+        enriched = enrich_research_provenance([item for _row, item in evidence_pairs])
+        items = []
+        seen_source_ids = set()
+        for (row, _original), item in zip(evidence_pairs, enriched, strict=True):
+            if item.source_id is not None and item.source_id in seen_source_ids:
+                continue
+            if item.source_id is not None:
+                seen_source_ids.add(item.source_id)
+            provenance = item.model_dump(mode="json", include={
+                "source_id", "duplicate_group_id", "duplicate_source_ids", "source_tier",
+                "independent_source_count", "event_verification",
+            })
+            items.append({**row, **provenance})
+            if len(items) >= limit:
+                break
         coverage_note = (
             (
                 "Results merge provider responses and are bounded; an empty result does not prove no event occurred."
@@ -777,6 +945,7 @@ class SimulatedTradeRepublicService:
             )
         )
         return {
+            "schema_version": 2,
             "status": "available" if items else "coverage_unknown",
             "provider": "multi_source" if self.blind else "scenario_fixtures",
             "retrieved_at": self._as_of.isoformat(),
@@ -860,6 +1029,8 @@ class SimulatedTradeRepublicService:
         news_end_date: str | None = None,
         news_limit: int = 10,
         company_lookback_days: int = 365,
+        include_history: bool = True,
+        include_portfolio_context: bool = True,
     ) -> dict[str, Any]:
         """Return the same bounded candidate bundle using scenario data only."""
         from tradingagents.dataflows.traderepublic_market_data import SUPPORTED_INDICATORS
@@ -875,18 +1046,37 @@ class SimulatedTradeRepublicService:
             raise ValueError("research bundle news_limit must be between 1 and 20")
         if type(company_lookback_days) is not int or not 1 <= company_lookback_days <= 3650:
             raise ValueError("company_lookback_days must be between 1 and 3650")
+        if type(include_history) is not bool or type(include_portfolio_context) is not bool:
+            raise ValueError("research bundle include flags must be booleans")
 
-        identity = self.instrument(isin, exchange_id)
+        _symbol, instrument, identity_model = self._resolve(isin, exchange_id)
+        identity = self._identity_values(identity_model)
         now = self._as_of
         end_date = news_end_date or now.date().isoformat()
         start_date = news_start_date or (now.date() - timedelta(days=30)).isoformat()
         query = news_query or identity.get("name") or identity.get("ticker") or identity["isin"]
-        account = dict(self.account_snapshot())
-        account.pop("account_key", None)
-        favorites = self.watchlists()
-        quote = self.quote(isin, exchange_id)
-        candle_data = self.candles(isin, range_=range_, exchange_id=exchange_id)
-        analysis = self.analyze(isin, indicators, range_=range_, exchange_id=exchange_id)
+        if include_portfolio_context:
+            account = dict(self.account_snapshot())
+            account.pop("account_key", None)
+            favorites = self.watchlists()
+        else:
+            account = {}
+            favorites = []
+        quote = self._quote_values(instrument, identity_model)
+        candles = self._selected_candles(instrument, range_)
+        frame = candles_to_frame(
+            identity_model, candles, decision_cutoff=now, requested_range=range_,
+        )
+        frame.attrs["source"] = self.source
+        analysis = calculate_indicators(
+            frame, indicators, decision_cutoff=now, requested_range=range_,
+        )
+        analysis.update({
+            "calculated_at": now.isoformat(),
+            "requested_range": range_,
+            "first_timestamp": candles[0].timestamp.isoformat(),
+            "candle_count": len(candles),
+        })
         news = self.research_news(
             query=query, start_date=start_date, end_date=end_date, limit=news_limit,
             isin=isin, exchange_id=exchange_id,
@@ -897,7 +1087,7 @@ class SimulatedTradeRepublicService:
 
         def fixture_item(row: dict[str, Any], kind: str) -> ResearchItem | None:
             provider = str(row.get("provider") or "scenario_fixtures")
-            source_name = str(row.get("publisher") or provider)[:160]
+            source_name = str(row.get("source_name") or row.get("publisher") or provider)[:160]
             provider, source_name = self._research_provenance(provider, source_name)
             url = row.get("url")
             if not isinstance(url, str) or not url.lower().startswith(("https://", "http://")):
@@ -913,8 +1103,8 @@ class SimulatedTradeRepublicService:
                 return None
             try:
                 return ResearchItem(
-                    instrument_isin=row.get("instrument_isin") or identity["isin"],
-                    exchange_id=row.get("exchange_id") or identity["exchange_id"],
+                    instrument_isin=row.get("instrument_isin"),
+                    exchange_id=row.get("exchange_id"),
                     provider=provider,
                     source_name=source_name,
                     source_url=url,
@@ -942,6 +1132,8 @@ class SimulatedTradeRepublicService:
             item = fixture_item(row, "fundamental")
             if item is not None:
                 company_items.append(item)
+        news_items = unique_source_items(enrich_research_provenance(news_items))
+        company_items = enrich_research_provenance(company_items)
 
         gaps = []
         for source in (news, context):
@@ -969,7 +1161,8 @@ class SimulatedTradeRepublicService:
             "instrument": fields,
             "decision_time": now.isoformat(),
             "quote": quote,
-            "history": candle_data.get("candles", []),
+            "history": [_json(candle) for candle in candles] if include_history else [],
+            "history_included": include_history,
             "indicators": analysis,
             "news": [item.model_dump(mode="json") for item in news_items],
             "company_context": [item.model_dump(mode="json") for item in company_items],
@@ -992,11 +1185,13 @@ class SimulatedTradeRepublicService:
             "decision_time": now.isoformat(),
             "account_context": account,
             "favorites_context": favorites,
+            "portfolio_context_included": include_portfolio_context,
             "candidate": candidate.model_dump(mode="json"),
             "coverage_gaps": candidate_payload["coverage_gaps"],
         }
         response_payload["fingerprint"] = hashlib.sha256(json.dumps(
             {"account_context": account, "favorites_context": favorites,
+             "portfolio_context_included": include_portfolio_context,
              "candidate_fingerprint": candidate.fingerprint},
             sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str,
         ).encode("utf-8")).hexdigest()
@@ -1028,7 +1223,10 @@ class SimulatedTradeRepublicService:
                 snapshot["source"] = self.source
             return snapshots
 
-    def request_cancel_order(self, order_id: str) -> dict[str, Any]:
+    def request_cancel_order(
+        self, order_id: str, *, client_request_id: str | None = None,
+        decision_id: str | None = None, mandate_id: str | None = None,
+    ) -> dict[str, Any]:
         """Cancel only the in-memory simulated order; never reaches a broker."""
         with self._lock:
             if not isinstance(order_id, str) or not order_id.strip():
@@ -1196,6 +1394,9 @@ class SimulatedTradeRepublicService:
         quantity: int,
         order_type: str = "limit",
         limit_price: float | None = None,
+        client_request_id: str | None = None,
+        decision_id: str | None = None,
+        mandate_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             preview = self._preview_locked(

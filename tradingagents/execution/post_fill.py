@@ -11,8 +11,10 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from tradingagents.execution.earnings import earnings_source
 from tradingagents.execution.entry_lifecycle import _historical_proof, _matches, _root_proof
 from tradingagents.execution.gate import evaluate
+from tradingagents.execution.liquidity import liquidity_source
 from tradingagents.execution.models import TERMINAL_ORDER_STATUSES, BrokerOrder, OrderSide
 from tradingagents.execution.risk import execution_snapshot
 
@@ -65,7 +67,8 @@ def prepare_post_fill(intent, broker, store, config, audit, *, live_enabled=Fals
         raise ValueError('post_fill_snapshot_stale')
     _historical_proof(store, audit, intent, snapshot.account_key, snapshot.account_mode)
     gate = evaluate(intent, snapshot, config, store, apply_evidence=False,
-                    protection_capabilities=broker.capabilities(), live_enabled=live_enabled)
+                    protection_capabilities=broker.capabilities(), live_enabled=live_enabled,
+                    liquidity=liquidity_source(config), earnings=earnings_source(config))
     reason = gate.reason if not gate.ok else (
         'post_fill_authorized_quantity_changed' if gate.intent.qty != intent.qty else None)
     audit.append('post_fill_preparation_gate', {

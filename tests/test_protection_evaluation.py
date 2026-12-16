@@ -2,6 +2,8 @@
 
 import time
 from copy import deepcopy
+from datetime import date
+from unittest import mock
 
 import pytest
 
@@ -13,9 +15,23 @@ from tradingagents.execution.evaluation import build_report
 STAMP = 1768262400.0  # 2026-01-13 UTC; execution day, not the analysis label.
 
 
+def _statistics_neutral(metrics, criteria, only=None):
+    """These suites judge protection readiness, not decision statistics (spec 039)."""
+    rows = [("min_evaluated_20d", 0), ("min_hit_rate_20d_pct", 0), ("min_avg_excess_return_pct", 0)]
+    return [{"name": n, "value": v, "threshold": 0, "ok": True}
+            for n, v in rows if only is None or n in only]
+
+
+def statistics_neutral():
+    """Context manager: the go-live statistics always pass, for suites about other criteria."""
+    return mock.patch("tradingagents.execution.evaluation._evidence_criteria", _statistics_neutral)
+
+
 def report(events=(), orders=(), **kwargs):
-    return build_report(list(events), list(orders), _config().limits, _closes,
-                        GoLiveCriteria(**CRITERIA), **kwargs)
+    with statistics_neutral():
+        return build_report(list(events), list(orders), _config().limits, _closes,
+                            GoLiveCriteria(**CRITERIA), open_of=_closes,
+                            today=date(2026, 12, 31), **kwargs)
 
 
 def protected_history():

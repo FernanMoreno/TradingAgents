@@ -13,6 +13,7 @@ from tradingagents.research.normalization import (
     normalize_research_item,
 )
 from tradingagents.research.port import ResearchProvider
+from tradingagents.research.provenance import enrich_research_provenance, unique_source_items
 
 _MAX_ITEMS = 20
 _MAX_TEXT = 800
@@ -148,24 +149,12 @@ def _collect_news(
     for excluded in filtered.excluded:
         gaps.append(_provider_gap(excluded.item.provider, excluded.reason))
 
-    selected: list[ResearchItem] = []
-    seen: set[str] = set()
-    for item in sorted(
+    ordered = sorted(
         filtered.items,
         key=lambda row: (row.published_at or row.observed_at, row.provider, row.source_name),
         reverse=True,
-    ):
-        identity_key = item.source_url or "|".join((
-            item.provider,
-            str(item.content.get("title", "")).casefold(),
-            (item.published_at or item.observed_at).isoformat(),
-        ))
-        if identity_key in seen:
-            continue
-        seen.add(identity_key)
-        selected.append(item)
-        if len(selected) >= limit:
-            break
+    )
+    selected = unique_source_items(enrich_research_provenance(ordered))[:limit]
     return selected, _unique_gaps(gaps)
 
 
@@ -210,6 +199,7 @@ def research_news(
         else "No dated result was eligible in the requested window; coverage may be incomplete."
     )
     return {
+        "schema_version": 2,
         "status": _coverage_status(items, gaps),
         "provider": "multi_source",
         "providers": list(_NEWS_PROVIDERS),

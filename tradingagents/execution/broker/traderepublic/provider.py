@@ -56,6 +56,67 @@ def _money(value: Any, label: str, *, fallback_currency: str | None = None) -> M
     return MoneyAmount(amount=parse_decimal(amount, label), currency=currency.strip().upper())
 
 
+def _optional_money(value: Any, label: str, *, fallback_currency: str | None = None) -> MoneyAmount | None:
+    """Keep a valid amount unknown when no reliable currency is available."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        currency = _first(value, "currency", "currencyId", "currencyCode", default=fallback_currency)
+        amount = _first(value, "amount", "value", "total", "available", "price")
+    else:
+        currency = fallback_currency
+        amount = value
+    if isinstance(currency, str) and currency.strip():
+        return _money(value, label, fallback_currency=fallback_currency)
+    parse_decimal(amount, label)
+    return None
+
+
+def _currency_code(value: Any) -> str | None:
+    if isinstance(value, dict):
+        value = _first(value, "currency", "currencyId", "currencyCode", "code")
+    if isinstance(value, str) and value.strip():
+        return value.strip().upper()
+    return None
+
+
+def _instrument_currency(data: dict, core: dict) -> str | None:
+    listings = data.get("listings")
+    has_listing_metadata = isinstance(listings, list) and bool(listings)
+    listing_currencies = [
+        _currency_code(_first(listing, "currency", "currencyId", "currencyCode"))
+        if isinstance(listing, dict) else None
+        for listing in listings
+    ] if isinstance(listings, list) else []
+    known_listing_currencies = {currency for currency in listing_currencies if currency}
+    listings_are_complete = bool(listing_currencies) and all(listing_currencies)
+
+    explicit = _currency_code(_first(
+        data, "currency", "currencyId", "currencyCode",
+        "core.currency", "core.currencyId", "core.currencyCode",
+        default=_first(core, "currency", "currencyId", "currencyCode"),
+    ))
+    if explicit is not None:
+        if has_listing_metadata and not listings_are_complete:
+            return None
+        if known_listing_currencies and known_listing_currencies != {explicit}:
+            return None
+        return explicit
+
+    notional_currency = _currency_code(_first(
+        data, "notionalCurrency", "core.notionalCurrency",
+        default=_first(core, "notionalCurrency"),
+    ))
+    if notional_currency is not None and (
+        not has_listing_metadata
+        or (listings_are_complete and known_listing_currencies == {notional_currency})
+    ):
+        return notional_currency
+    if listings_are_complete and len(known_listing_currencies) == 1:
+        return next(iter(known_listing_currencies))
+    return None
+
+
 def _order_type(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -113,16 +174,13 @@ def _instrument(raw: Any, *, fallback_isin: str | None = None,
         "core.officialName",
         default=_first(core, "shortName", "name"),
     )
-    currency = _first(
-        data, "currency", "currencyId", "core.currency", "core.currencyId",
-        default=_first(core, "currency", "currencyId"),
-    )
+    currency = _instrument_currency(data, core)
     if not ticker:
         raise ValueError("Trade Republic instrument ticker is missing")
     return InstrumentIdentity(
         isin=str(isin), exchange_id=str(exchange), ticker=str(ticker),
         name=str(name) if name else None,
-        currency=str(currency) if currency else None,
+        currency=currency,
         data_symbol=str(_first(data, "dataSymbol", "data_symbol", default=ticker)),
     )
 
@@ -393,7 +451,9 @@ class TradeRepublicProvider:
                 item, "averagePrice", "averageEntryPrice", "avgPrice", "averageBuyIn",
             )
             current_value = _money(value_raw, "position value", fallback_currency=total_cash.currency) if value_raw is not None else None
-            average_price = _money(average_raw, "average price", fallback_currency=instrument.currency) if average_raw is not None else None
+            average_price = _optional_money(
+                average_raw, "average price", fallback_currency=instrument.currency,
+            )
             positions.append(PositionSnapshot(
                 instrument=instrument,
                 quantity=quantity,
@@ -563,7 +623,11 @@ class TradeRepublicProvider:
 
     async def quote(self, isin: str, exchange_id: str | None = None) -> QuoteSnapshot:
         instrument = await self.instrument(isin, exchange_id)
-        raw = _mapping(await self.client.ticker(isin, exchange_id), "quote")
+        return await self.quote_for_identity(instrument)
+
+    async def quote_for_identity(self, instrument: InstrumentIdentity) -> QuoteSnapshot:
+        """Fetch a quote when the exact instrument identity is already resolved."""
+        raw = _mapping(await self.client.ticker(instrument.isin, instrument.exchange_id), "quote")
         bid_raw = raw.get("bid")
         ask_raw = raw.get("ask")
         last_raw = raw.get("last")

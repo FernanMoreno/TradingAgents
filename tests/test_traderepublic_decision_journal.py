@@ -40,8 +40,6 @@ def _decision_input(decision_id="decision-1"):
         "action": "buy",
         "thesis_summary": "Enter only while dated evidence and invalidation remain unchanged.",
         "evidence_refs": [],
-        "order_refs": [],
-        "outcome": "pending",
     }
 
 
@@ -98,6 +96,39 @@ def test_execution_journal_rejects_outcome_observed_before_decision(tmp_path):
     with pytest.raises(ValueError, match="before its decision"):
         store.append_decision_outcome(
             "account", "account-a", "live", "decision-1", "filled", "2026-01-05T00:00:00Z"
+        )
+
+
+def test_stored_execution_results_are_scoped_available_and_idempotent(tmp_path):
+    store = ExecutionStore(tmp_path / "state.db")
+    store.append_decision_record("account", "account-a", "live", _record())
+    result = {
+        "schema_version": 1,
+        "decision_id": "decision-1",
+        "available_as_of": "2026-01-07T10:00:00Z",
+        "environment": "live",
+        "execution_status": "partially_filled",
+        "source_fingerprint": "a" * 64,
+    }
+
+    assert store.save_decision_evaluation_result("account", "account-a", "live", "decision-1", result)
+    replay = {**result, "available_as_of": "2026-01-08T10:00:00Z"}
+    assert not store.save_decision_evaluation_result("account", "account-a", "live", "decision-1", replay)
+    assert store.list_decision_evaluation_results(
+        "account", "account-a", "live", as_of="2026-01-07T09:00:00Z",
+    ) == []
+    [stored] = store.list_decision_evaluation_results(
+        "account", "account-a", "live", as_of="2026-01-08T11:00:00Z",
+    )
+    assert stored["available_as_of"] == "2026-01-07T10:00:00Z"
+    assert store.list_decision_evaluation_results(
+        "account", "account-b", "live", as_of="2026-01-08T11:00:00Z",
+    ) == []
+
+    with pytest.raises(ValueError, match="conflicts"):
+        store.save_decision_evaluation_result(
+            "account", "account-a", "live", "decision-1",
+            {**result, "execution_status": "filled"},
         )
 
 

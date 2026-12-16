@@ -381,8 +381,22 @@ def test_missing_unknown_clock_refuses_enrolment(tmp_path, monkeypatch):
 
 
 def test_runner_configures_timeout_before_any_broker_observation(tmp_path, monkeypatch):
-    from tradingagents.execution.runner import run_ticker
+    from tradingagents.execution.runner import submit_prepared_intent
     store, audit, broker, clock = setup(tmp_path, monkeypatch)
+    from tests.test_paper_evaluation import _config
+
+    config = _config(protection={
+        "enabled": True,
+        "max_loss_per_position_pct": 5,
+        "pass_interval_seconds": 30,
+        "confirmation_timeout_seconds": 5,
+        "entry_expiry_minutes_before_close": 30,
+    })
+    intent = OrderIntent(
+        intent_id="timeout-check", client_order_id="timeout-check", run_id="test-run",
+        ticker="AAPL", trade_date="2026-10-01", side="buy", qty=1, limit_price=100,
+        reference_price=100, rating="Buy", sizing_source="test", mode="paper",
+    )
     calls = []
     broker.configure_operation_timeout = lambda value: calls.append(('timeout', value))
     original = broker.snapshot
@@ -392,8 +406,7 @@ def test_runner_configures_timeout_before_any_broker_observation(tmp_path, monke
         return original()
     broker.snapshot = snapshot
     store.activate_kill_switch('stopped', 'test')
-    result = run_ticker(None, 'AAPL', '2026-10-01', policy(), broker, store, audit, 'test-run',
-                        reference_price=lambda _: 100)
+    result = submit_prepared_intent(intent, config, broker, store, audit)
     assert result.reason == 'kill_switch' and 'snapshot' in calls
 
 

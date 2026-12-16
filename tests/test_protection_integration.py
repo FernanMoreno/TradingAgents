@@ -23,7 +23,6 @@ def config():
                    "max_consecutive_failures": 3},
         "sizing_mode": "table", "rating_weights": {"Buy": 1, "Overweight": 0.5, "Underweight": 0.5},
         "universe": ["AAPL"], "evidence": {"enabled": False},
-        "vote_runs": 1, "vote_quorum": 1,
     })
     return cfg.model_copy(update={"protection": SimpleNamespace(
         enabled=True, max_loss_per_position_pct=5, pass_interval_seconds=5,

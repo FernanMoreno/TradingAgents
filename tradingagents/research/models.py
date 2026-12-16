@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime, timezone
 from typing import Any, Literal
 
@@ -13,6 +14,7 @@ ResearchKind = Literal[
 ]
 ResearchVintage = Literal["point_in_time", "current_snapshot", "unknown"]
 ResearchStatus = Literal["available", "partial", "stale", "unavailable", "invalid"]
+EventVerification = Literal["unknown", "unverified", "verified"]
 
 
 def _aware_utc(value: datetime) -> datetime:
@@ -41,6 +43,13 @@ class ResearchInstrument(BaseModel):
             raise ValueError("instrument identity fields cannot be blank")
         return normalized
 
+    @field_validator("currency")
+    @classmethod
+    def _currency_code(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Z]{3}", value):
+            raise ValueError("instrument currency must be a three-letter ISO code")
+        return value
+
 
 class ResearchItem(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -51,6 +60,14 @@ class ResearchItem(BaseModel):
     provider: str = Field(min_length=1, max_length=80)
     source_name: str = Field(min_length=1, max_length=160)
     source_url: str | None = Field(default=None, max_length=1000)
+    source_id: str | None = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    duplicate_group_id: str | None = Field(
+        default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"
+    )
+    duplicate_source_ids: list[str] = Field(default_factory=list, max_length=100)
+    source_tier: int | None = Field(default=None, ge=1, le=3)
+    independent_source_count: int | None = Field(default=None, ge=0, le=100)
+    event_verification: EventVerification = "unknown"
     retrieved_at: datetime
     observed_at: datetime | None = None
     published_at: datetime | None = None
@@ -79,6 +96,13 @@ class ResearchItem(BaseModel):
         if value is not None and not value.strip().lower().startswith(("https://", "http://")):
             raise ValueError("source_url must use http or https")
         return value.strip() if value is not None else None
+
+    @field_validator("duplicate_source_ids")
+    @classmethod
+    def _valid_duplicate_source_ids(cls, values: list[str]) -> list[str]:
+        if any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in values):
+            raise ValueError("duplicate_source_ids must contain SHA-256 identifiers")
+        return values
 
     @field_validator("retrieved_at", "observed_at", "published_at", "valid_from", "valid_to")
     @classmethod
@@ -119,9 +143,11 @@ class ResearchBundle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     instrument: ResearchInstrument
+    schema_version: Literal[2] = 2
     decision_time: datetime
     quote: dict[str, Any] | None = None
     history: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
+    history_included: bool = True
     indicators: dict[str, Any] = Field(default_factory=dict)
     news: list[ResearchItem] = Field(default_factory=list, max_length=100)
     company_context: list[ResearchItem] = Field(default_factory=list, max_length=100)
@@ -140,8 +166,10 @@ class CandidateResearchResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     decision_time: datetime
+    schema_version: Literal[2] = 2
     account_context: dict[str, Any]
     favorites_context: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
+    portfolio_context_included: bool = True
     candidate: ResearchBundle
     coverage_gaps: list[ResearchCoverageGap] = Field(default_factory=list, max_length=100)
     fingerprint: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
@@ -165,5 +193,5 @@ class CandidateResearchResponse(BaseModel):
 
 __all__ = [
     "CandidateResearchResponse", "ResearchBundle", "ResearchCoverageGap", "ResearchInstrument", "ResearchItem",
-    "ResearchKind", "ResearchStatus", "ResearchVintage",
+    "EventVerification", "ResearchKind", "ResearchStatus", "ResearchVintage",
 ]

@@ -11,7 +11,7 @@ EventType = Literal["earnings", "guidance", "m_and_a", "legal", "management", "p
                     "macro", "rumor", "other"]
 Direction = Literal["positive", "negative", "neutral"]
 Magnitude = Literal["low", "medium", "high"]
-Strength = Literal["strong", "weak", "none"]
+Strength = Literal["strong", "weak", "none", "unknown"]
 
 
 class NewsItem(BaseModel):

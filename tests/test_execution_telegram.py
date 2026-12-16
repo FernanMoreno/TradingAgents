@@ -48,6 +48,18 @@ def test_pending_message_has_details_and_two_buttons(store):
 
 
 @pytest.mark.unit
+def test_pending_message_displays_exact_mandate_provenance_and_currency(store):
+    intent = _pending_intent(store).model_copy(update={
+        "instrument_currency": "EUR", "mandate_id": "mandate-1", "mandate_revision": 3,
+        "operator_client": "codex", "client_request_id": "request-1", "decision_id": "decision-1",
+    })
+    text, _ = pending_message(intent, "manual_mode")
+    assert "EUR" in text and "USD" not in text
+    assert "Mandate: mandate-1 rev 3" in text
+    assert "codex / request-1 / decision-1" in text
+
+
+@pytest.mark.unit
 def test_authorized_approval_decides_the_intent(store):
     _pending_intent(store)
     answer = handle_callback(_callback("a:abc123:n0nce"), store, POLICY, AuditLog(store))

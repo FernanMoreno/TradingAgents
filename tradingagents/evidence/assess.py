@@ -14,10 +14,32 @@ _SIDE_DIRECTION = {"buy": "positive", "sell": "negative"}
 def assess_evidence(ticker: str, side: str, items: list[NewsItem], extractor,
                     ohlcv: pd.DataFrame | None, min_independent_sources: int,
                     market_move_pct: float, volume_ratio: float) -> EvidenceSummary:
-    """``strong`` only when an event in the trade's direction is independently
-    corroborated and the market moved with it; ``none`` when there is no usable news."""
+    """Keep news-derived risk unknown; callers cannot inject event extraction."""
     if not items:
         return EvidenceSummary(ticker=ticker, strength="none", reason="no_news")
+    return EvidenceSummary(
+        ticker=ticker,
+        strength="unknown",
+        news_available=True,
+        extraction_failed=True,
+        reason="event_extraction_unverified",
+    )
+
+
+def _assess_redteam_evidence(ticker: str, side: str, items: list[NewsItem], extractor,
+                             ohlcv: pd.DataFrame | None, min_independent_sources: int,
+                             market_move_pct: float, volume_ratio: float) -> EvidenceSummary:
+    """Exercise deterministic extraction defenses in offline red-team fixtures only."""
+    if not items:
+        return EvidenceSummary(ticker=ticker, strength="none", reason="no_news")
+    if extractor is None:
+        return EvidenceSummary(
+            ticker=ticker,
+            strength="unknown",
+            news_available=True,
+            extraction_failed=True,
+            reason="event_extraction_unverified",
+        )
     events, failed = extractor.extract(ticker, items)
     if failed:
         return EvidenceSummary(ticker=ticker, strength="none", news_available=True,

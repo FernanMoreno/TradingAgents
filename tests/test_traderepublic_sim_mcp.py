@@ -2,6 +2,7 @@ import asyncio
 import json
 import socket
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -152,6 +153,81 @@ def test_time_stepped_service_accepts_five_year_range_and_reports_coverage(tmp_p
     assert candles["first_timestamp"].startswith("2026-01-06")
     assert indicators["candle_count"] == 3
     assert indicators["requested_range"] == "5y"
+
+
+def test_research_bundle_can_omit_raw_history_and_repeated_portfolio_context(tmp_path):
+    service = SimulatedTradeRepublicService(
+        _scenario(tmp_path), blind=True, as_of="2026-01-09T00:00:00Z"
+    )
+
+    result = service.research_bundle(
+        _ISIN,
+        "LSX",
+        range_="1y",
+        indicators=["rsi"],
+        include_history=False,
+        include_portfolio_context=False,
+    )
+
+    assert result["candidate"]["history"] == []
+    assert result["candidate"]["history_included"] is False
+    assert result["candidate"]["indicators"]["candle_count"] == 4
+    assert result["portfolio_context_included"] is False
+    assert result["account_context"] == {}
+    assert result["favorites_context"] == []
+
+
+def test_research_bundle_reuses_one_selected_candle_series(tmp_path):
+    service = SimulatedTradeRepublicService(
+        _scenario(tmp_path), blind=True, as_of="2026-01-09T00:00:00Z"
+    )
+    select = service._selected_candles
+    calls = 0
+
+    def counted_select(instrument, range_):
+        nonlocal calls
+        calls += 1
+        return select(instrument, range_)
+
+    service._selected_candles = counted_select
+    service.research_bundle(_ISIN, "LSX", range_="1y", indicators=["rsi"])
+
+    assert calls == 1
+
+
+def test_five_year_compact_bundle_stays_below_ten_percent_of_full_payload(tmp_path):
+    scenario = _scenario(tmp_path)
+    first = datetime(2021, 1, 1)
+    rows = ["timestamp,open,high,low,close,volume"]
+    date = first
+    index = 0
+    while index < 1300:
+        if date.weekday() < 5:
+            close = 10 + index * 0.01
+            rows.append(
+                f"{date.date()},{close - 0.1},{close + 0.5},{close - 0.5},{close},1000"
+            )
+            index += 1
+        date += timedelta(days=1)
+    (tmp_path / "candles.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    service = SimulatedTradeRepublicService(
+        scenario, blind=True, as_of="2026-01-09T00:00:00Z"
+    )
+
+    full = service.research_bundle(_ISIN, "LSX", range_="5y", indicators=["rsi", "macd"])
+    compact = service.research_bundle(
+        _ISIN, "LSX", range_="5y", indicators=["rsi", "macd"],
+        include_history=False, include_portfolio_context=False,
+    )
+    full_size = len(json.dumps(full, separators=(",", ":"), ensure_ascii=False))
+    compact_size = len(json.dumps(compact, separators=(",", ":"), ensure_ascii=False))
+
+    assert len(full["candidate"]["history"]) >= 1000
+    assert compact["candidate"]["history"] == []
+    assert compact["candidate"]["indicators"]["candle_count"] == len(
+        full["candidate"]["history"]
+    )
+    assert compact_size <= full_size * 0.1
 
 
 def test_time_stepped_research_excludes_future_retrieval_and_current_snapshots(tmp_path):
@@ -487,6 +563,8 @@ def test_fastmcp_exposes_same_tools_and_runs_all_tools_without_network(tmp_path,
                 "tr_request_cancel_order",
                 "tr_decision_context",
                 "tr_record_decision",
+                "tr_market_snapshot",
+                "tr_wait_for_trigger",
             }
         )
         for name in live_tools:
@@ -536,6 +614,14 @@ def test_fastmcp_exposes_same_tools_and_runs_all_tools_without_network(tmp_path,
                 },
             ),
             ("tr_orders", {"include_terminated": False}),
+            ("tr_market_snapshot", {"listings": [{"isin": _ISIN, "exchange_id": "LSX"}]}),
+            ("tr_wait_for_trigger", {
+                "conditions": [{
+                    "kind": "price_above", "isin": _ISIN,
+                    "exchange_id": "LSX", "price": 1,
+                }],
+                "timeout_seconds": 1,
+            }),
             ("tr_decision_context", {"candidate_isins": [_ISIN]}),
             (
                 "tr_record_decision",
@@ -547,8 +633,6 @@ def test_fastmcp_exposes_same_tools_and_runs_all_tools_without_network(tmp_path,
                         "thesis_summary": "Hold until the cited evidence or invalidation changes.",
                         "invalidation_conditions": [],
                         "evidence_refs": [],
-                        "order_refs": [],
-                        "outcome": "not_applicable",
                     }
                 },
             ),
@@ -578,6 +662,8 @@ def test_fastmcp_exposes_same_tools_and_runs_all_tools_without_network(tmp_path,
         assert results["tr_research_news"]["provider"] == "scenario_fixtures"
         assert results["tr_company_context"]["profile"]["status"] == "withheld_current_only"
         assert results["tr_research_bundle"]["candidate"]["instrument"]["isin"] == _ISIN
+        assert results["tr_market_snapshot"]["quotes"][0]["isin"] == _ISIN
+        assert results["tr_wait_for_trigger"]["status"] == "triggered"
         assert len(results["tr_research_bundle"]["fingerprint"]) == 64
         assert "account_key" not in results["tr_research_bundle"]["account_context"]
         assert results["tr_preview_order"]["simulated"] is True

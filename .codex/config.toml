@@ -1,0 +1,6 @@
+[mcp_servers.tradingagents-traderepublic]
+command = "uv"
+args = ["run", "--project", ".", "--locked", "python", "-m", "tradingagents.mcp_launcher", "tradingagents.traderepublic_mcp_server"]
+env = { TRADINGAGENTS_MCP_TIER = "analyze", TRADINGAGENTS_TR_SESSION_STORE = "file", TRADINGAGENTS_TR_SESSION_FILE = "~/.local/state/tradingagents/traderepublic-session.json", TRADINGAGENTS_MCP_CLIENT = "codex" }
+enabled_tools = ["tr_account_snapshot", "tr_watchlists", "tr_search", "tr_instrument", "tr_quote", "tr_candles", "tr_analyze", "tr_research_news", "tr_company_context", "tr_research_bundle", "tr_orders", "tr_decision_context", "tr_market_snapshot", "tr_wait_for_trigger"]
+required = true

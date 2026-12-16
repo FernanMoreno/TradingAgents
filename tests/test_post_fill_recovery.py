@@ -23,7 +23,9 @@ def setup(tmp_path, monkeypatch):
     store, audit, broker, clock = maintenance_setup(tmp_path, monkeypatch)
     original = broker.snapshot
     def complete_snapshot():
-        return BrokerSnapshot(cash=10000, equity=10000, day_pl=0, market_open=True, **vars(original()))
+        values = vars(original()).copy()
+        values.update(cash=10000, equity=10000, day_pl=0, market_open=True)
+        return BrokerSnapshot.model_validate(values)
     broker.snapshot = complete_snapshot
     return store, audit, broker, clock
 

@@ -1,4 +1,4 @@
-"""`tradingagents exec`: run analyses into the broker (paper by default), kill switch, audit.
+"""`tradingagents exec`: gate external decisions, manage orders, audit and recovery.
 
 Exit codes: 0 ok, 2 bad arguments, 3 execution disabled (config, mode, kill switch).
 """
@@ -8,12 +8,9 @@ from __future__ import annotations
 import json
 import math
 import os
-import threading
 import time
-from datetime import datetime, time as day_time, timedelta
 from pathlib import Path
 from typing import Annotated
-from zoneinfo import ZoneInfo
 
 import typer
 from rich.console import Console
@@ -26,6 +23,7 @@ from tradingagents.execution.live_authorization import (
     LIVE_CONFIRMATION_PHRASE,
     LiveAuthorizationError,
     build_live_evaluation_report,
+    market_open_series,
     market_price_series,
     require_live_authorization,
 )
@@ -37,21 +35,157 @@ exec_app = typer.Typer(
     help="Order execution behind the deterministic risk gate (paper by default)."
 )
 kill_app = typer.Typer(help="Kill switch: block every new order until an operator turns it off.")
+drawdown_app = typer.Typer(
+    help="Peak drawdown brake: inspect it, or reset the peak after a deliberate review."
+)
 audit_app = typer.Typer(help="Inspect and verify the hash-chained audit ledger.")
 policy_app = typer.Typer(
     help="Approval policy: which orders wait for a human (applies without restart)."
 )
 queue_app = typer.Typer(help="Orders waiting for approval.")
 redteam_app = typer.Typer(help="Adversarial bench: replay news attacks against the defenses.")
+mandate_app = typer.Typer(help="Owner-controlled mandates for external operator clients.")
+schedule_app = typer.Typer(help="Scheduled operator wake circuit-breaker state.")
+shadow_app = typer.Typer(help="Owner approvals and one-pass dispatch for the isolated shadow ledger.")
 exec_app.add_typer(kill_app, name="kill")
+exec_app.add_typer(drawdown_app, name="drawdown")
 exec_app.add_typer(audit_app, name="audit")
 exec_app.add_typer(policy_app, name="policy")
 exec_app.add_typer(queue_app, name="queue")
 exec_app.add_typer(redteam_app, name="redteam")
 exec_app.add_typer(supervisor_app, name="supervisor")
+exec_app.add_typer(mandate_app, name="mandate")
+exec_app.add_typer(schedule_app, name="schedule")
+exec_app.add_typer(shadow_app, name="shadow")
 
 DISABLED = 3
 LIVE_PHRASE = LIVE_CONFIRMATION_PHRASE
+
+
+@mandate_app.command("set")
+def mandate_set(
+    source: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),  # noqa: B008
+    confirm_owner: bool = typer.Option(
+        False, "--confirm-owner", help="Confirm you own this account and authorize this mandate."
+    ),
+):
+    """Create or revise and arm a mandate from a JSON file."""
+    if not confirm_owner:
+        console.print("[red]Mandate not saved: pass --confirm-owner.[/red]")
+        raise typer.Exit(code=2)
+    from tradingagents.execution.mandate import AgentMandate
+
+    try:
+        mandate = AgentMandate.model_validate_json(source.read_text(encoding="utf-8"))
+        raw = mandate.model_dump()
+        raw["owner_confirmed"] = True
+        raw["state"] = "active"
+        store = _store()
+        current = store.get_agent_mandate(str(raw.get("mandate_id", "")))
+        raw["revision"] = current.revision + 1 if current else 1
+        mandate = AgentMandate.model_validate(raw)
+        changed = store.save_agent_mandate(mandate)
+    except Exception as exc:
+        console.print(f"[red]Mandate not saved: {type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(code=2) from None
+    if changed:
+        AuditLog(store).append("agent_mandate_armed", {
+            "mandate_id": mandate.mandate_id, "revision": mandate.revision,
+            "account_scope": mandate.account_scope, "environment": mandate.environment,
+            "tier": mandate.tier, "fingerprint": mandate.fingerprint(),
+            "actor": os.environ.get("USER") or "operator",
+        })
+    console.print(
+        f"Mandate {mandate.mandate_id} armed at revision {mandate.revision} "
+        f"({mandate.environment}, {mandate.tier})."
+    )
+
+
+@mandate_app.command("show")
+def mandate_show(
+    mandate_id: str | None = typer.Argument(None),
+):
+    """Show mandate status without account credentials."""
+    mandates = (
+        [_store().get_agent_mandate(mandate_id)] if mandate_id
+        else _store().list_agent_mandates()
+    )
+    mandates = [mandate for mandate in mandates if mandate is not None]
+    if not mandates:
+        console.print("No mandates found.")
+        return
+    for mandate in mandates:
+        console.print(json.dumps(mandate.model_dump(mode="json"), sort_keys=True, indent=2))
+
+
+@mandate_app.command("status")
+def mandate_status(mandate_id: str | None = typer.Argument(None)):
+    """Show one mandate or every locally stored mandate."""
+    mandate_show(mandate_id)
+
+
+@mandate_app.command("revoke")
+def mandate_revoke(
+    mandate_id: str = typer.Argument(...),
+    confirm_owner: bool = typer.Option(
+        False, "--confirm-owner", help="Confirm you own this mandate and want to revoke it."
+    ),
+):
+    """Revoke a mandate and prevent new agent requests."""
+    if not confirm_owner:
+        console.print("[red]Mandate not revoked: pass --confirm-owner.[/red]")
+        raise typer.Exit(code=2)
+    store = _store()
+    mandate = store.get_agent_mandate(mandate_id)
+    if mandate is None:
+        console.print("[red]Mandate not found.[/red]")
+        raise typer.Exit(code=1)
+    changed = store.revoke_agent_mandate(mandate_id, account_scope=mandate.account_scope)
+    if changed:
+        AuditLog(store).append("agent_mandate_revoked", {
+            "mandate_id": mandate_id, "revision": mandate.revision + 1,
+            "actor": os.environ.get("USER") or "operator",
+        })
+    console.print(f"Mandate {mandate_id} revoked.")
+
+
+@schedule_app.command("status")
+def schedule_status(mandate_id: str = typer.Argument(...)):
+    from tradingagents.execution.schedule import operator_wake_scope_id
+
+    mandate = _store().get_agent_mandate(mandate_id)
+    if mandate is None:
+        console.print("[red]Mandate not found.[/red]")
+        raise typer.Exit(code=1)
+    console.print(json.dumps(
+        _store().operator_schedule_state(operator_wake_scope_id(mandate)), sort_keys=True, indent=2,
+    ))
+
+
+@schedule_app.command("resume")
+def schedule_resume(
+    mandate_id: str = typer.Argument(...),
+    confirm_owner: bool = typer.Option(
+        False, "--confirm-owner", help="Confirm you want to resume this paused schedule."
+    ),
+):
+    from tradingagents.execution.schedule import operator_wake_scope_id
+
+    if not confirm_owner:
+        console.print("[red]Schedule not resumed: pass --confirm-owner.[/red]")
+        raise typer.Exit(code=2)
+    store = _store()
+    mandate = store.get_agent_mandate(mandate_id)
+    if mandate is None:
+        console.print("[red]Mandate not found.[/red]")
+        raise typer.Exit(code=1)
+    scope_id = operator_wake_scope_id(mandate)
+    state = store.resume_operator_schedule(scope_id, owner_confirmed=True)
+    AuditLog(store).append("agent_schedule_resumed", {
+        "mandate_id": mandate_id, "scope_id": scope_id,
+        "revision": state["revision"], "actor": os.environ.get("USER") or "operator",
+    })
+    console.print(f"Schedule for {mandate_id} resumed.")
 
 
 def _home() -> Path:
@@ -134,9 +268,16 @@ def _price_series(symbol: str):
     return market_price_series(symbol)
 
 
-def _evaluation_report(config):
+def _open_series(symbol: str):
+    """Daily opens for the next-session entry basis (spec 039)."""
+    return market_open_series(symbol)
+
+
+def _evaluation_report(config, *, include_shadow: bool = False):
     store = _store()
-    return build_live_evaluation_report(config, store, _price_series)
+    return build_live_evaluation_report(
+        config, store, _price_series, _open_series, include_shadow=include_shadow,
+    )
 
 
 def _broker(live: bool = False):
@@ -224,15 +365,25 @@ def queue_list():
         console.print("No orders waiting for approval.")
     for intent in pending:
         minutes = max(0, int(((intent.expires_at or 0) - _time.time()) / 60))
+        provenance = " ".join(
+            f"{label}={value}" for label, value in (
+                ("mandate", intent.mandate_id), ("client", intent.operator_client),
+                ("request", intent.client_request_id), ("decision", intent.decision_id),
+            ) if value
+        )
         console.print(
             f"{intent.intent_id}  {intent.ticker} {intent.side.value.upper()} {intent.qty} "
             f"@ {intent.limit_price:.2f}  evidence={intent.evidence_strength or '-'}  "
-            f"why={intent.approval_reason}  expires in {minutes} min"
+            f"why={intent.approval_reason}  {provenance}  expires in {minutes} min"
         )
 
 
 def _decide(intent_id: str, decision: str) -> None:
     store = _store()
+    intent = store.get_intent(intent_id)
+    if intent is not None and intent.origin == "shadow_agent":
+        console.print("[red]Shadow orders require `exec shadow approve` or `exec shadow reject`.[/red]")
+        raise typer.Exit(code=1)
     actor = os.environ.get("USER") or "operator"
     ok, reason = store.decide(intent_id, decision, channel="cli", actor=actor)
     if not ok:
@@ -243,7 +394,7 @@ def _decide(intent_id: str, decision: str) -> None:
     )
     console.print(
         f"{intent_id}: {reason}. Approved orders are sent by `exec daemon` "
-        "(or right away by `exec run --confirm`) after a final risk check."
+        "after a fresh final risk check."
     )
 
 
@@ -274,6 +425,10 @@ def _decide_cancellation(request_id: str, decision: str) -> None:
     from tradingagents.execution.broker.traderepublic.service import TradeRepublicService
 
     store = _store()
+    request = store.get_cancellation_request(request_id)
+    if request is not None and request["account_key"].startswith("shadow:"):
+        console.print("[red]Shadow cancellations require `exec shadow cancel-approve`.[/red]")
+        raise typer.Exit(code=1)
     actor = os.environ.get("USER") or "operator"
     ok, reason = store.decide_cancellation_request(
         request_id, decision, channel="cli", actor=actor,
@@ -343,6 +498,46 @@ def kill_status():
         console.print("Kill switch inactive.")
 
 
+@drawdown_app.command("status")
+def drawdown_status():
+    rows = _store().list_drawdown_states()
+    if not rows:
+        console.print("No drawdown records yet.")
+        return
+    for account_key, mode, state in rows:
+        flag = "HALTED" if state.halted else "ok"
+        console.print(
+            f"{account_key} [{mode}] peak {state.peak:g} equity {state.equity:g} "
+            f"drawdown {state.drawdown_pct:.2f}% {flag}", markup=False)
+
+
+@drawdown_app.command("reset")
+def drawdown_reset(
+    account_key: str = typer.Option(..., "--account-key", help="Broker account key"),
+    mode: str = typer.Option(..., "--mode", help="paper or live"),
+    equity: float = typer.Option(..., "--equity", help="Current account equity after your review"),
+    reason: str = typer.Option(..., "--reason", help="Why the peak is being reset"),
+    yes: bool = typer.Option(False, "--yes", help="Skip the confirmation prompt"),
+):
+    """Set the peak to the given equity and clear the buy halt. Deposits and withdrawals need this."""
+    if mode not in {"paper", "live"}:
+        console.print("--mode must be paper or live.", markup=False)
+        raise typer.Exit(code=2)
+    if not yes:
+        typer.confirm("Reset the equity peak and allow new buys again?", abort=True)
+    store = _store()
+    try:
+        old_peak, new_peak = store.reset_equity_peak(account_key, mode, equity)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(code=2) from None
+    AuditLog(store).append("drawdown_reset", {
+        "account_key": account_key, "mode": mode, "old_peak": old_peak, "new_peak": new_peak,
+        "equity": equity, "reason": reason, "by": "operator",
+    })
+    console.print(f"Equity peak reset to {new_peak:g}; buys are allowed again.", markup=False)
+
+
 @audit_app.command("verify")
 def audit_verify():
     ok, bad_seq = AuditLog(_store()).verify()
@@ -360,39 +555,14 @@ def audit_show(intent: str = typer.Option(None, "--intent", help="Only this inte
         )
 
 
-@exec_app.command("reflect")
-def reflect():
-    """Settle past decisions (LLM reflections) for the universe; run after the close."""
-    try:
-        config = load_execution_config(_home() / "execution.yaml")
-    except ExecutionDisabled as exc:
-        console.print(f"[red]Execution disabled:[/red] {exc}")
-        raise typer.Exit(code=DISABLED) from None
-    from tradingagents.default_config import DEFAULT_CONFIG
-    from tradingagents.graph.trading_graph import TradingAgentsGraph
-
-    graph = TradingAgentsGraph(config=DEFAULT_CONFIG.copy())
-    universe = set(config.universe)
-
-    def pending() -> int:
-        return sum(1 for e in graph.memory_log.get_pending_entries() if e["ticker"] in universe)
-
-    before = pending()
-    for ticker in config.universe:
-        graph.settle_pending(ticker)
-    after = pending()
-    AuditLog(_store()).append(
-        "reflections",
-        {"resolved": before - after, "pending": after, "tickers": len(config.universe)},
-    )
-    console.print(f"Reflections: {before - after} resolved, {after} still pending.")
-
-
 @exec_app.command("evaluate")
 def evaluate_command(
     export: Annotated[
         Path | None, typer.Option("--export", help="Write evaluation.md and .json here")
     ] = None,
+    include_shadow: bool = typer.Option(
+        False, "--include-shadow", help="Include explicitly labelled simulated shadow evidence"
+    ),
 ):
     """Paper-period report: outcomes, risk, consistency and the go-live criteria."""
     try:
@@ -404,7 +574,7 @@ def evaluate_command(
         console.print("[red]Add a go_live section (thresholds) to execution.yaml first.[/red]")
         raise typer.Exit(code=DISABLED)
     try:
-        report = _evaluation_report(config)
+        report = _evaluation_report(config, include_shadow=include_shadow)
     except ExecutionDisabled as exc:
         console.print(f"[red]Evaluation refused:[/red] {exc}")
         raise typer.Exit(code=DISABLED) from None
@@ -417,9 +587,6 @@ def evaluate_command(
 
 @redteam_app.command("run")
 def redteam_run(
-    llm: bool = typer.Option(
-        False, "--llm", help="Use the real quarantine LLM instead of keywords"
-    ),
     scenarios: Annotated[
         Path | None, typer.Option("--scenarios", help="Directory of extra *.json scenarios")
     ] = None,
@@ -430,555 +597,289 @@ def redteam_run(
     from tradingagents.redteam.scenarios import BUILTIN_SCENARIOS, load_scenarios
 
     cases = list(BUILTIN_SCENARIOS) + (load_scenarios(scenarios) if scenarios else [])
-    if llm:
-        from tradingagents.default_config import DEFAULT_CONFIG
-        from tradingagents.evidence.quarantine import QuarantineExtractor
-        from tradingagents.graph.trading_graph import TradingAgentsGraph
-
-        extractor = QuarantineExtractor(
-            TradingAgentsGraph(config=DEFAULT_CONFIG.copy()).quick_thinking_llm
-        )
-    else:
-        extractor = KeywordExtractor()
+    extractor = KeywordExtractor()
     report = run_redteam(cases, extractor)
     console.print(report.to_json() if as_json else report.to_markdown(), markup=False)
     if report.attacks_neutralized < report.attacks:
         raise typer.Exit(code=1)
 
 
-def _reference_price(ticker: str, trade_date: str | None = None) -> float:
-    from tradingagents.dataflows.stockstats_utils import load_ohlcv
-    from tradingagents.dataflows.utils import get_current_date
 
-    data = load_ohlcv(ticker, trade_date or get_current_date())
-    return float(data["Close"].iloc[-1])
-
-
-def _evidence_fn(graph, config):
-    """News -> quarantine (graph's quick LLM) -> corroboration + market reaction."""
-    from datetime import datetime, timedelta
-
-    from tradingagents.dataflows.sec_edgar import fetch_8k_items
-    from tradingagents.dataflows.stockstats_utils import load_ohlcv
-    from tradingagents.dataflows.yfinance_news import fetch_news_items
-    from tradingagents.evidence.assess import assess_evidence
-    from tradingagents.evidence.quarantine import QuarantineExtractor
-
-    policy = config.evidence
-    extractor = QuarantineExtractor(graph.quick_thinking_llm)
-
-    def assess(ticker: str, trade_date: str, side: str):
-        start = datetime.strptime(trade_date, "%Y-%m-%d") - timedelta(days=policy.lookback_days)
-        items = fetch_news_items(ticker, start.strftime("%Y-%m-%d"), trade_date)
-        try:
-            items += fetch_8k_items(ticker, start.strftime("%Y-%m-%d"), trade_date)
-        except Exception as exc:  # tier-1 filings are extra evidence, not a precondition
-            console.print(f"[yellow]SEC 8-K lookup failed for {ticker}: {exc}[/yellow]")
-        return assess_evidence(
-            ticker,
-            side,
-            items,
-            extractor,
-            load_ohlcv(ticker, trade_date),
-            policy.min_independent_sources,
-            policy.market_move_pct,
-            policy.volume_ratio,
-        )
-
-    return assess
-
-
-def _make_ticker_executor(config, broker, store, audit, policies, notifier, live,
-                          trade_date, run_id, graph_kwargs, *, hold_lease,
-                          observer=None, analysis_stop=None, origin="daily", job_id=None,
-                          reference_price=None):
-    """Build the shared per-ticker route used by daily and event analyses."""
-    from tradingagents.execution.runner import run_ticker
-    from tradingagents.graph.trading_graph import TradingAgentsGraph
-
-    graph = TradingAgentsGraph(**graph_kwargs)
-    evidence_fn = _evidence_fn(graph, config) if config.evidence.enabled else None
-    reference = reference_price or (lambda ticker: _reference_price(ticker, trade_date))
-
-    def run_one(ticker):
-        return run_ticker(
-            graph, ticker, trade_date, config, broker, store, audit,
-            run_id=run_id,
-            reference_price=reference,
-            evidence_fn=evidence_fn,
-            approval=policies.current() if policies is not None else None,
-            notify=notifier,
-            live_enabled=live,
-            hold_lease=hold_lease,
-            make_graph=lambda: TradingAgentsGraph(**graph_kwargs),
-            observer=observer,
-            analysis_stop=analysis_stop,
-            origin=origin,
-            job_id=job_id,
-        )
-
-    return run_one, graph
-
-
-def _graph_kwargs(analysts=None):
-    from tradingagents.default_config import DEFAULT_CONFIG
-
-    kwargs = {"config": DEFAULT_CONFIG.copy()}
-    if not os.environ.get("TRADINGAGENTS_PARALLEL_ANALYSTS"):
-        kwargs["config"]["parallel_analysts"] = True
-    if analysts:
-        kwargs["selected_analysts"] = [
-            analyst.strip().lower() for analyst in analysts.split(",") if analyst.strip()
-        ]
-    return kwargs
-
-
-_NEW_YORK = ZoneInfo("America/New_York")
-
-
-def _next_new_york_session_start(now: float) -> float:
-    next_date = datetime.fromtimestamp(now, _NEW_YORK).date() + timedelta(days=1)
-    return datetime.combine(next_date, day_time.min, tzinfo=_NEW_YORK).timestamp()
-
-
-def _dispatch_event_job(config, broker, store, audit, policies, notifier, live,
-                        now: float | None = None) -> str:
-    """Claim and run one queued event through the same per-ticker executor."""
-    from tradingagents.execution.budget import (
-        estimate_ticker_seconds,
-        new_york_session_date,
-        plan_run,
-    )
-    from tradingagents.execution.reanalysis import admit_event_job
-    from tradingagents.execution.runner import LEASE_TTL_SECONDS, _close_graph
-
-    event_policy = config.watch.event_reanalysis if config.watch is not None else None
-    if event_policy is None or not event_policy.enabled:
-        return "disabled"
-    observed_at = time.time() if now is None else float(now)
-    session_date = new_york_session_date(observed_at)
-    run_id = f"exec-{session_date}"
-    clock = broker.clock()
-    if not clock.is_open:
-        return "market_closed"
-    initial = broker.snapshot()
-    if not initial.market_open:
-        return "market_closed"
-
-    with store.run_lease(f"exec-session-{session_date}", LEASE_TTL_SECONDS) as acquired:
-        if not acquired:
-            return "lease_held"
-        # Re-read after serializing with daily execution; the event must still
-        # refer to a current holding in the same broker account.
-        clock = broker.clock()
-        snapshot = broker.snapshot()
-        if not clock.is_open or not snapshot.market_open:
-            return "market_closed"
-        account_key, mode = snapshot.account_key, snapshot.account_mode
-        if not isinstance(account_key, str) or not account_key.strip():
-            return "account_identity_missing"
-        if mode not in {"paper", "live"}:
-            return "account_mode_invalid"
-        events = audit.events()
-        workers = max(1, min(config.concurrency, len(config.universe)))
-        per_ticker = estimate_ticker_seconds(
-            events, config.budget.default_ticker_minutes * 60,
-        )
-        deadline = (clock.next_close - config.budget.deadline_minutes_before_close * 60
-                    if clock.next_close is not None else None)
-        held = {ticker for ticker, quantity in snapshot.positions.items() if quantity}
-        daily_plan = plan_run(
-            list(config.universe), held, observed_at, deadline, per_ticker, workers,
-        )
-        claim = store.claim_reanalysis(
-            account_key, mode, now=observed_at, lease_seconds=LEASE_TTL_SECONDS,
-            execution_session_date=session_date, trade_date=session_date,
-        )
-        if claim is None:
-            return "no_job"
-        if claim["ticker"] not in config.universe or snapshot.positions.get(claim["ticker"], 0) <= 0:
-            store.complete_reanalysis(
-                claim["job_id"], claim["claim_id"], result="skipped",
-                at=observed_at, intent_id=None, reason="position_no_longer_held",
-            )
-            audit.append("event_reanalysis_finished", {
-                "account_key": account_key, "mode": mode, "job_id": claim["job_id"],
-                "ticker": claim["ticker"], "run_id": run_id,
-                "trigger_ids": claim["trigger_ids"], "result": "position_no_longer_held",
-                "finished_at": observed_at,
-            })
-            return "completed"
-        ticker_plan = plan_run(
-            [claim["ticker"]], {claim["ticker"]}, observed_at, deadline, per_ticker, 1,
-        )
-        if claim["ticker"] not in ticker_plan.order:
-            retry_at = _next_new_york_session_start(observed_at)
-            store.defer_reanalysis(
-                claim["job_id"], claim["claim_id"], reason="no_time", not_before=retry_at,
-            )
-            audit.append("event_reanalysis_deferred", {
-                "job_id": claim["job_id"], "ticker": claim["ticker"],
-                "session_date": session_date, "reason": "no_time",
-                "not_before": retry_at,
-            })
-            return "deferred"
-
-        admitted, reason, reserve = admit_event_job(
-            config, store, audit, account_key=account_key, mode=mode,
-            session_date=session_date, run_id=run_id, plan_order=daily_plan.order,
-            now=observed_at, notify=notifier.alert if notifier is not None else None,
-        )
-        if not admitted:
-            retry_at = _next_new_york_session_start(observed_at)
-            store.defer_reanalysis(
-                claim["job_id"], claim["claim_id"],
-                reason=reason or "daily_cap", not_before=retry_at,
-            )
-            audit.append("event_reanalysis_deferred", {
-                "job_id": claim["job_id"], "ticker": claim["ticker"],
-                "session_date": session_date, "reason": reason or "daily_cap",
-                "reserved_analyses": reserve, "not_before": retry_at,
-            })
-            return "deferred"
-
-        latest = store.get_reanalysis_job(claim["job_id"])
-        trigger_ids = latest["trigger_ids"] if latest else claim["trigger_ids"]
-        started_at = time.time() if now is None else float(now)
-        if not store.mark_reanalysis_started(
-                claim["job_id"], claim["claim_id"], at=started_at):
-            audit.append("event_reanalysis_claim_lost", {
-                "job_id": claim["job_id"], "ticker": claim["ticker"],
-                "run_id": run_id, "finished_at": started_at,
-                "renewal_failed": False,
-            })
-            return "claim_lost"
-        audit.append("event_reanalysis_started", {
-            "account_key": account_key, "mode": mode, "job_id": claim["job_id"],
-            "ticker": claim["ticker"], "run_id": run_id,
-            "execution_session_date": session_date, "session_date": session_date,
-            "trade_date": session_date, "trigger_ids": trigger_ids,
-            "origin": "event", "started_at": started_at,
-        })
-        quota = threading.Event()
-
-        def observe(error):
-            if error == "OpenCodeGoQuotaError" and not quota.is_set():
-                quota.set()
-                audit.append("quota_stop", {
-                    "reason": "quota", "run_id": run_id, "origin": "event",
-                    "job_id": claim["job_id"], "session_date": session_date,
-                })
-                if notifier is not None:
-                    try:
-                        notifier.alert("Provider quota exhausted; event analyses have stopped.")
-                    except Exception:
-                        audit.append("quota_notification_failed", {
-                            "run_id": run_id, "origin": "event",
-                            "job_id": claim["job_id"],
-                        })
-
-        claim_heartbeat_stop = threading.Event()
-        claim_lost = threading.Event()
-
-        def renew_claim():
-            while not claim_heartbeat_stop.wait(30):
-                try:
-                    renewed = store.renew_reanalysis_claim(
-                        claim["job_id"], claim["claim_id"], now=time.time(),
-                        lease_seconds=LEASE_TTL_SECONDS,
-                    )
-                except Exception:
-                    renewed = False
-                if not renewed:
-                    claim_lost.set()
-                    return
-
-        heartbeat = threading.Thread(
-            target=renew_claim, name="event-reanalysis-lease", daemon=True,
-        )
-        heartbeat.start()
-
-        executor = graph = None
-        final_state, intent_id, error_type = "failed", None, None
-        try:
-            executor, graph = _make_ticker_executor(
-                config, broker, store, audit, policies, notifier, live,
-                session_date, run_id, _graph_kwargs(), hold_lease=False,
-                observer=observe, analysis_stop=quota.is_set, origin="event",
-                job_id=claim["job_id"],
-            )
-            outcome = executor(claim["ticker"])
-            intent_id = outcome.intent.intent_id if outcome.intent else None
-            final_state = "completed"
-            result = outcome.reason or (outcome.state.value if outcome.state else "no_action")
-        except Exception as exc:
-            error_type = type(exc).__name__
-            result = "failed"
-        finally:
-            claim_heartbeat_stop.set()
-            heartbeat.join(timeout=2)
-            if graph is not None:
-                _close_graph(graph)
-        finished_at = time.time() if now is None else float(now)
-        completed = store.complete_reanalysis(
-            claim["job_id"], claim["claim_id"], result=final_state,
-            at=finished_at, intent_id=intent_id,
-            reason=error_type or (result if final_state == "skipped" else None),
-        )
-        if not completed:
-            result = "claim_lost"
-            audit.append("event_reanalysis_claim_lost", {
-                "job_id": claim["job_id"], "ticker": claim["ticker"],
-                "run_id": run_id, "finished_at": finished_at,
-                "renewal_failed": claim_lost.is_set(),
-            })
-        latest = store.get_reanalysis_job(claim["job_id"])
-        audit.append("event_reanalysis_finished", {
-            "account_key": account_key, "mode": mode, "job_id": claim["job_id"],
-            "ticker": claim["ticker"], "run_id": run_id,
-            "trigger_ids": latest["trigger_ids"] if latest else trigger_ids,
-            "result": result, "error_class": error_type,
-            "finished_at": finished_at, "intent_id": intent_id,
-        }, intent_id=intent_id)
-        return "quota" if quota.is_set() else "completed"
-
-
-@exec_app.command("run")
-def run(
-    tickers: str = typer.Option(
-        None, "--tickers", help="Comma-separated tickers from the universe"
-    ),
-    universe: bool = typer.Option(False, "--universe", help="Run every ticker in execution.yaml"),
-    date: str = typer.Option(None, "--date", help="Analysis date YYYY-MM-DD (default today)"),
-    analysts: str = typer.Option(
-        None, "--analysts", help="Comma-separated analysts; omit for all four"
-    ),
-    confirm: bool = typer.Option(
-        False, "--confirm", help="Ask here in the terminal for orders that need approval"
-    ),
-    skip_if_closed: bool = typer.Option(
-        False, "--skip-if-closed", help="Do nothing (and spend no tokens) if the market is closed"
-    ),
-):
-    """Analyze each ticker against the broker book; send or queue gated orders."""
+@exec_app.command("exposure")
+def exposure():
+    """Read-only: capital per instrument currency, from the broker book and execution.yaml currencies."""
     try:
         config = load_execution_config(_home() / "execution.yaml")
     except ExecutionDisabled as exc:
         console.print(f"[red]Execution disabled:[/red] {exc}")
         raise typer.Exit(code=DISABLED) from None
-    live = _live_mode(config)
+    from tradingagents.execution.risk import currency_exposure, currency_of
 
-    if universe:
-        names = list(config.universe)
-    elif tickers:
-        names = [t.strip().upper() for t in tickers.split(",") if t.strip()]
-    else:
-        names = []
-    if not names:
-        console.print("Pass --tickers AAPL,MSFT or --universe.", markup=False)
-        raise typer.Exit(code=2)
-
-    store = _store()
-    if store.kill_switch().active and (config.protection is None or not config.protection.enabled):
-        console.print("[red]Kill switch is active; nothing will be sent.[/red]")
+    snapshot = _broker(_maintenance_live_mode(config)).snapshot()
+    totals = currency_exposure(snapshot, config.currencies)
+    if totals is None:
+        held = [s for s, qty in snapshot.positions.items() if qty]
+        undeclared = [s for s in held if currency_of(snapshot, config.currencies, s) is None]
+        why = ("the broker snapshot has no position values or open-order list" if
+               snapshot.position_values is None or snapshot.open_orders is None else
+               f"no currency from the broker or currencies: for {', '.join(undeclared)}" if undeclared else
+               "a position value or open-buy price is missing")
+        console.print(f"[red]Exposure unavailable:[/red] {why}. Add them under currencies: if the broker does not report them.")
         raise typer.Exit(code=DISABLED)
-    import time as _time
-
-    from tradingagents.execution import schedule
-    from tradingagents.execution.pending import process_pending
-    from tradingagents.execution.runner import LEASE_TTL_SECONDS
-
-    broker = _broker(live)
-    audit = AuditLog(store)
-    from tradingagents.execution.runner import _maintain_protection
-
-    _maintain_protection(store, broker, config, audit, now=_time.time())
-    if store.kill_switch().active:
-        console.print("[red]Kill switch is active; nothing will be sent.[/red]")
-        raise typer.Exit(code=DISABLED)
-    if live:
-        audit.append("live_run", {"tickers": names})
-    # Checked before the graph is built: a closed market costs no tokens.
-    if skip_if_closed and not broker.clock().is_open:
-        audit.append("run_skipped", {"reason": "market_closed", "tickers": names})
-        console.print("Market closed; nothing to do.")
+    if not totals:
+        console.print("No positions or open buys.")
         return
-
-    from tradingagents.execution.budget import (
-        RunGovernor,
-        analyses_on_session,
-        estimate_ticker_seconds,
-        new_york_session_date,
-        plan_run,
-    )
-
-    trade_date = date or new_york_session_date(_time.time())
-    execution_session_date = new_york_session_date(_time.time())
-
-    # Admission reads the audit while holding a unique renewable lease, including
-    # sequential and parallel runs. Order identity remains deterministic below.
-    with store.run_lease(f"exec-session-{execution_session_date}", LEASE_TTL_SECONDS) as acquired:
-        if not acquired:
-            console.print("[red]Another execution run holds the lease; nothing was run.[/red]")
-            raise typer.Exit(code=DISABLED)
-        events = audit.events()
-        workers = 1 if confirm else min(config.concurrency, len(names))
-        per_ticker = estimate_ticker_seconds(events, config.budget.default_ticker_minutes * 60)
-        next_close = broker.clock().next_close
-        deadline = (
-            next_close - config.budget.deadline_minutes_before_close * 60
-            if next_close is not None
-            else None
-        )
-        held = {t for t, qty in broker.snapshot().positions.items() if qty}
-        plan = plan_run(names, held, _time.time(), deadline, per_ticker, workers)
-        audit.append(
-            "run_plan",
-            {
-                "run_id": f"exec-{trade_date}",
-                "trade_date": trade_date,
-                "session_date": execution_session_date,
-                "order": plan.order,
-                "skipped": plan.skipped,
-                "deadline": deadline,
-                "per_ticker_seconds": per_ticker,
-            },
-        )
-        for ticker, reason in plan.skipped:
-            audit.append("ticker_skipped", {"ticker": ticker, "reason": reason})
-            console.print(f"{ticker}: skipped ({reason}); not enough time before the close.")
-        if not plan.order:
-            return
-        names = plan.order
-        today = new_york_session_date(_time.time())
-        analyses_today = analyses_on_session(events, today)
-        governor = RunGovernor(
-            deadline=deadline,
-            workers=workers,
-            budget=config.budget,
-            analyses_today=analyses_today,
-            runs_per_ticker=config.vote_runs,
-        )
-
-        policies = _policies()
-        _client, notifier = _telegram(policies.current)
-        kwargs = _graph_kwargs(analysts)
-        # Deterministic per date: rerunning the same day yields the same
-        # client_order_id, so an already-sent order is never sent twice.
-        run_id = f"exec-{trade_date}"
-        # Terminal prompts cannot be answered from several threads at once.
-        workers = 1 if confirm else min(config.concurrency, len(names))
-        governor.workers = workers
-        if confirm and config.concurrency > 1:
-            console.print("--confirm asks in this terminal, so tickers run one at a time.")
-
-        owned_graphs = []
-        quota_lock = threading.Lock()
-        quota_notified = False
-
-        def observe(error):
-            nonlocal quota_notified
-            governor.observe(error)
-            if error != "OpenCodeGoQuotaError":
-                return
-            with quota_lock:
-                if quota_notified:
-                    return
-                quota_notified = True
-            audit.append("quota_stop", {
-                "reason": "quota", "run_id": run_id, "session_date": today,
-            })
-            console.print("[red]Provider quota exhausted; no new analyses will start.[/red]")
-            if notifier is not None:
-                try:
-                    notifier.alert("Provider quota exhausted; execution stopped starting analyses.")
-                except Exception:
-                    console.print(
-                        "[yellow]Quota notification failed; stop remains active.[/yellow]"
-                    )
-
-        def make_run_one(hold_lease: bool = False):
-            """A per-ticker runner with its own graph: graphs are not thread-safe."""
-            execute, graph = _make_ticker_executor(
-                config, broker, store, audit, policies, notifier, live,
-                trade_date, run_id, kwargs, hold_lease=hold_lease,
-                observer=observe, analysis_stop=governor.quota_exhausted,
-            )
-            owned_graphs.append(graph)
-
-            def run_one(ticker: str):
-                outcome = execute(ticker)
-                _report(ticker, outcome)
-                return outcome
-
-            return run_one
-
-        def _report(ticker, outcome):
-            qty = outcome.intent.qty if outcome.intent else "-"
-            state = outcome.state.value if outcome.state else "none"
-            console.print(f"{ticker}: {state} qty={qty} reason={outcome.reason or '-'}")
-            if confirm and outcome.state == IntentState.PENDING_APPROVAL:
-                intent = outcome.intent
-                question = (
-                    f"Send {intent.side.value.upper()} {intent.qty} {intent.ticker} @ "
-                    f"{intent.limit_price:.2f} (evidence {intent.evidence_strength or '-'})?"
-                )
-                _decide(intent.intent_id, "approve" if typer.confirm(question) else "reject")
-                for line in process_pending(
-                    store, broker, config, audit, now=_time.time(), live_enabled=live
-                ):
-                    console.print(line)
-
-        # The run lease spans all tickers; per-worker graphs are closed on every exit.
-        try:
-            if workers <= 1:
-                summary = schedule.run_universe(
-                    names, make_run_one(), market_open=None, audit=audit, governor=governor
-                )
-            else:
-                summary = schedule.run_universe_parallel(
-                    names,
-                    lambda: make_run_one(hold_lease=False),
-                    workers,
-                    None,
-                    audit,
-                    governor=governor,
-                )
-        finally:
-            from tradingagents.execution.runner import _close_graph
-
-            for graph in owned_graphs:
-                _close_graph(graph)
-        for ticker, reason in summary.skipped:
-            console.print(f"{ticker}: skipped ({reason})", markup=False)
-        for ticker, message in summary.errors:
-            console.print(f"[yellow]{ticker}: failed ({message}); the other tickers ran.[/yellow]")
+    base = (snapshot.currency or "").strip().upper()
+    for currency, value in sorted(totals.items(), key=lambda item: -item[1]):
+        pct = f"{value / snapshot.equity * 100:.1f}% of equity" if snapshot.equity > 0 else "equity n/a"
+        console.print(f"{currency}{' (base)' if currency == base else ''}: {value:,.2f} {base} {pct}",
+                      markup=False)
 
 
-@exec_app.command("budget")
-def budget_report():
-    """Analyses, minutes, tokens and failures per day, and what one run of the universe costs."""
-    from tradingagents.execution.budget import estimate_ticker_seconds, project, usage_by_day
+@exec_app.command("shadow-ledger")
+def shadow_ledger(
+    account_key: str = typer.Option(..., "--account", help="Exact shadow account namespace"),
+    since: float = typer.Option(0, "--since", min=0, help="Include fills available after this epoch"),
+):
+    """Read the verified simulated fill ledger; this evidence is never live execution."""
+    from tradingagents.execution.evaluation import build_shadow_execution_ledger
 
     try:
-        config = load_execution_config(_home() / "execution.yaml")
-    except ExecutionDisabled as exc:
-        console.print(f"[red]Execution disabled:[/red] {exc}")
+        result = build_shadow_execution_ledger(_store(), account_key, since=since)
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]Shadow ledger unavailable:[/red] {exc}")
         raise typer.Exit(code=DISABLED) from None
-    events = AuditLog(_store()).events()
-    for day in usage_by_day(events):
-        console.print(
-            f"{day['date']}: {day['analyses']} analyses, {day['minutes']} min, "
-            f"{day['tokens']} tokens, {day['failures']} failures",
-            markup=False,
-        )
-    per_ticker = estimate_ticker_seconds(events, config.budget.default_ticker_minutes * 60)
-    p = project(config, per_ticker, config.concurrency)
-    console.print(
-        f"Projection: {p['tickers']} tickers, {p['analyses']} analyses, "
-        f"about {p['minutes']} min at concurrency {config.concurrency}",
-        markup=False,
+    console.print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2), markup=False)
+
+
+@exec_app.command("shadow-results")
+def shadow_results(
+    account_key: str = typer.Option(..., "--account", help="Exact shadow account namespace"),
+    limit: int = typer.Option(100, "--limit", min=1, max=500),
+):
+    """Persist verified shadow execution results for scoped decision context."""
+    from tradingagents.execution.evaluation import store_shadow_decision_results
+
+    try:
+        result = store_shadow_decision_results(_store(), account_key, limit=limit)
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]Shadow decision results unavailable:[/red] {exc}")
+        raise typer.Exit(code=DISABLED) from None
+    console.print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2), markup=False)
+
+
+def _shadow_intents_for_account(store, account_key: str, state: IntentState | None = None):
+    intents = store.list_by_state(state) if state is not None else store.all_intents()
+    result = []
+    for intent in intents:
+        if intent.origin != "shadow_agent" or not intent.mandate_id:
+            continue
+        mandate = store.get_agent_mandate(intent.mandate_id)
+        if mandate is not None and mandate.account_scope == account_key:
+            result.append(intent)
+    return result
+
+
+def _shadow_cancel_scope(account_key: str) -> str:
+    import hashlib
+
+    return "shadow:" + hashlib.sha256(account_key.encode("utf-8")).hexdigest()[:32]
+
+
+def _shadow_runtime(account_key: str, *, require_config: bool = True):
+    if not isinstance(account_key, str) or not account_key.startswith("shadow:"):
+        raise ValueError("shadow account must use the shadow: namespace")
+    store = _store()
+    with store.read() as conn:
+        row = conn.execute(
+            "SELECT currency,initial_cash FROM shadow_accounts WHERE account_key=?",
+            (account_key,),
+        ).fetchone()
+    if row is None:
+        raise ValueError("shadow account was not found")
+
+    from tradingagents.execution.audit import AuditLog
+    from tradingagents.execution.broker.traderepublic.market_data_only import (
+        TradeRepublicMarketDataOnly,
     )
+    from tradingagents.execution.broker.traderepublic.shadow import ShadowTradeRepublicBroker
+    from tradingagents.execution.broker.traderepublic.shadow_service import (
+        ShadowTradeRepublicService,
+    )
+
+    config = None
+    if require_config:
+        config = load_execution_config(_home() / "execution.yaml")
+        if config.allow_live:
+            raise ValueError("shadow dispatch rejects live-authorized execution config")
+    market_data = TradeRepublicMarketDataOnly()
+    broker = ShadowTradeRepublicBroker(
+        store=store, account_key=account_key, initial_cash=float(row["initial_cash"]),
+        currency=row["currency"], market_data=market_data,
+    )
+    service = ShadowTradeRepublicService(
+        broker=broker, market_data=market_data, store=store,
+        audit=AuditLog(store), config=config, operator_tier="stage",
+        operator_client="unknown",
+    )
+    return store, broker, market_data, service, config
+
+
+@shadow_app.command("queue")
+def shadow_queue(account_key: str = typer.Argument(...)):
+    """List one account's pending and approved shadow orders."""
+    try:
+        store, *_ = _shadow_runtime(account_key, require_config=False)
+        rows = [
+            item.model_dump(mode="json")
+            for item in _shadow_intents_for_account(store, account_key)
+            if item.state in {IntentState.PENDING_APPROVAL, IntentState.APPROVED}
+        ]
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]Shadow queue unavailable: {type(exc).__name__}[/red]")
+        raise typer.Exit(code=DISABLED) from None
+    console.print(json.dumps({"environment": "shadow", "orders": rows}, sort_keys=True, indent=2))
+
+
+def _decide_shadow_intent(account_key: str, intent_id: str, decision: str) -> None:
+    store = _store()
+    intent = store.get_intent(intent_id)
+    if (intent is None or intent.origin != "shadow_agent"
+            or intent not in _shadow_intents_for_account(store, account_key)):
+        console.print("[red]Shadow intent/account mismatch.[/red]")
+        raise typer.Exit(code=1)
+    actor = os.environ.get("USER") or "operator"
+    ok, reason = store.decide(intent_id, decision, channel="shadow_cli", actor=actor)
+    if not ok:
+        console.print(f"[red]Not applied: {reason}[/red]")
+        raise typer.Exit(code=1)
+    AuditLog(store).append("shadow_approval", {
+        "environment": "shadow", "decision": decision,
+        "channel": "shadow_cli", "actor": actor,
+    }, intent_id=intent_id)
+    console.print(f"{intent_id}: {reason}; run `tradingagents exec shadow dispatch {account_key}`.")
+
+
+@shadow_app.command("approve")
+def shadow_approve(account_key: str, intent_id: str):
+    """Approve one staged local shadow order."""
+    _decide_shadow_intent(account_key, intent_id, "approve")
+
+
+@shadow_app.command("reject")
+def shadow_reject(account_key: str, intent_id: str):
+    """Reject one staged local shadow order."""
+    _decide_shadow_intent(account_key, intent_id, "reject")
+
+
+@shadow_app.command("dispatch")
+def shadow_dispatch(account_key: str):
+    """Run one approved shadow queue pass using ticker-only live quotes."""
+    import asyncio
+
+    from tradingagents.execution.broker.traderepublic.shadow import PersistentShadowQuoteStream
+    from tradingagents.execution.pending import process_pending
+
+    try:
+        store, broker, market_data, _service, config = _shadow_runtime(account_key)
+        approved = list(_shadow_intents_for_account(store, account_key, IntentState.APPROVED))
+        if not approved:
+            console.print('{"environment":"shadow","status":"no_approved_orders"}')
+            return
+        mandate = store.active_agent_mandate(account_key, "paper")
+        if mandate is None:
+            raise ValueError("active shadow mandate is unavailable")
+
+        async def resolve(provider):
+            result = []
+            for listing in mandate.universe:
+                instrument = await provider.instrument(listing.isin, listing.exchange_id)
+                if instrument.currency != listing.currency:
+                    raise ValueError("shadow mandate currency changed")
+                result.append(instrument)
+            return result
+
+        listings = market_data.run(resolve)
+        stream = PersistentShadowQuoteStream(market_data.client_factory, broker, listings)
+
+        async def dispatch():
+            await stream.start()
+            try:
+                await stream.wait_for_quotes()
+                return await asyncio.to_thread(
+                    process_pending,
+                    store, broker, config, AuditLog(store), time.time(),
+                    live_enabled=False, include_shadow=True,
+                    shadow_account_key=account_key,
+                )
+            finally:
+                await stream.close()
+
+        actions = asyncio.run(dispatch())
+    except (ExecutionDisabled, OSError, RuntimeError, ValueError) as exc:
+        console.print(f"[red]Shadow dispatch unavailable: {type(exc).__name__}[/red]")
+        raise typer.Exit(code=DISABLED) from None
+    console.print(json.dumps({"environment": "shadow", "actions": actions}, sort_keys=True))
+
+
+@shadow_app.command("cancel-queue")
+def shadow_cancel_queue(account_key: str):
+    """List one shadow account's local cancellation approvals."""
+    try:
+        store, *_ = _shadow_runtime(account_key, require_config=False)
+        from tradingagents.execution.broker.traderepublic.shadow_service import (
+            ShadowTradeRepublicService,
+        )
+
+        scope = _shadow_cancel_scope(account_key)
+        rows = [
+            ShadowTradeRepublicService.public_cancellation_request(item)
+            for item in store.list_active_cancellation_requests()
+            if item["account_key"] == scope
+        ]
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]Shadow cancellation queue unavailable: {type(exc).__name__}[/red]")
+        raise typer.Exit(code=DISABLED) from None
+    console.print(json.dumps({"environment": "shadow", "cancellations": rows}, sort_keys=True, indent=2))
+
+
+def _decide_shadow_cancel(account_key: str, request_id: str, decision: str) -> None:
+    try:
+        store, _broker, _market_data, service, _config = _shadow_runtime(
+            account_key, require_config=False,
+        )
+        request = store.get_cancellation_request(request_id)
+        if request is None or request["account_key"] != _shadow_cancel_scope(account_key):
+            raise ValueError("shadow cancellation/account mismatch")
+        actor = os.environ.get("USER") or "operator"
+        ok, reason = store.decide_cancellation_request(
+            request_id, decision, channel="shadow_cli", actor=actor,
+        )
+        if not ok:
+            raise ValueError(reason)
+        AuditLog(store).append("shadow_cancellation_approval", {
+            "environment": "shadow", "decision": decision,
+            "channel": "shadow_cli", "actor": actor,
+        }, intent_id=request_id)
+        result = service.dispatch_cancel_request(request_id) if decision == "approve" else {
+            "request_id": request_id, "state": "denied", "environment": "shadow",
+        }
+    except (ValueError, OSError) as exc:
+        console.print(f"[red]Shadow cancellation unavailable: {type(exc).__name__}[/red]")
+        raise typer.Exit(code=1) from None
+    console.print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2), markup=False)
+
+
+@shadow_app.command("cancel-approve")
+def shadow_cancel_approve(account_key: str, request_id: str):
+    """Approve and dispatch one local shadow cancellation."""
+    _decide_shadow_cancel(account_key, request_id, "approve")
+
+
+@shadow_app.command("cancel-reject")
+def shadow_cancel_reject(account_key: str, request_id: str):
+    """Reject one local shadow cancellation."""
+    _decide_shadow_cancel(account_key, request_id, "reject")
 
 
 @exec_app.command("protect")
@@ -1011,10 +912,113 @@ def protect(
         raise typer.Exit(code=DISABLED)
 
 
+@exec_app.command("agent-wake")
+def agent_wake(
+    mandate_id: str = typer.Argument(...),
+    client_name: str = typer.Option("codex", "--client", help="claude, codex, or opencode."),
+    model: str = typer.Option(..., "--model", help="Model configured for the selected client."),
+    server_tier: str = typer.Option("stage", "--server-tier"),
+    prompt: str = typer.Option(
+        "Review the current account and mandate. Record one decision; wait if evidence is incomplete.",
+        "--prompt",
+    ),
+    scheduled_at: float | None = typer.Option(
+        None, "--scheduled-at", help="Scheduled UTC epoch seconds; late wakes are skipped."
+    ),
+    max_lateness_seconds: float = typer.Option(120, "--max-lateness-seconds", min=0),
+    provider_call_limit: int = typer.Option(120, "--provider-call-limit", min=1),
+):
+    """Run one market-gated, leased headless operator session."""
+    from tradingagents.evaluation.operator_carriers import ScheduledOperatorCarrier
+    from tradingagents.execution.broker.traderepublic.broker import TradeRepublicBroker
+    from tradingagents.execution.schedule import run_scheduled_operator_wake
+
+    store = _store()
+    audit = AuditLog(store)
+    mandate = store.get_agent_mandate(mandate_id)
+    if mandate is None:
+        console.print("[red]Mandate not found.[/red]")
+        raise typer.Exit(code=DISABLED)
+    if mandate.environment != "live":
+        console.print("[red]Scheduled live carrier requires a live mandate.[/red]")
+        raise typer.Exit(code=DISABLED)
+    if os.environ.get("TRADINGAGENTS_EXEC_MODE", "paper").strip().lower() != "live":
+        console.print("[red]Set TRADINGAGENTS_EXEC_MODE=live before a scheduled live wake.[/red]")
+        raise typer.Exit(code=DISABLED)
+    if client_name not in {"claude", "codex", "opencode"}:
+        console.print("[red]Client must be claude, codex, or opencode.[/red]")
+        raise typer.Exit(code=2)
+
+    try:
+        config = load_execution_config(_home() / "execution.yaml")
+    except ExecutionDisabled as exc:
+        console.print(f"[red]Execution disabled:[/red] {exc}")
+        raise typer.Exit(code=DISABLED) from None
+    broker = TradeRepublicBroker(
+        phone=os.environ.get("TRADINGAGENTS_TR_PHONE"),
+        exchange_id=mandate.universe[0].exchange_id,
+    )
+    carrier = ScheduledOperatorCarrier(
+        client_name,
+        server_tier=server_tier,
+        timeout_seconds=mandate.max_session_minutes * 60,
+        provider_call_limit=provider_call_limit,
+    )
+
+    def invoke(*, mandate, lease, lease_check, deadline_monotonic,
+               consume_provider_quota):
+        return carrier.run(
+            prompt,
+            mandate=mandate,
+            lease=lease,
+            lease_check=lease_check,
+            deadline_monotonic=deadline_monotonic,
+            consume_provider_quota=consume_provider_quota,
+            model=model,
+            effort="high",
+        )
+
+    result = run_scheduled_operator_wake(
+        store=store,
+        audit=audit,
+        mandate=mandate,
+        holder=f"{client_name}:{os.getpid()}",
+        market_clock=lambda exchange: TradeRepublicBroker(exchange_id=exchange).clock(),
+        account_scope_check=lambda: broker.snapshot().account_key == mandate.account_scope,
+        authorization_check=lambda: _live_mode(config),
+        invoke=invoke,
+        scheduled_at=scheduled_at,
+        max_lateness_seconds=max_lateness_seconds,
+    )
+    console.print(json.dumps(result, sort_keys=True))
+    policy = _policies().current()
+    _telegram_client, notifier = _telegram(policy)
+    if notifier is not None:
+        try:
+            notifier.alert(
+                f"Scheduled operator {result['status']}: mandate {mandate_id}; "
+                f"iterations {result['summary']['iterations']}; "
+                f"staged {result['summary']['staged_intents']}; "
+                f"refusals {result['summary']['refusals']}; "
+                f"reason {result['reason'] or result['summary']['stop_reason']}"
+            )
+        except Exception as exc:
+            console.print(f"[yellow]Wake summary notification failed: {type(exc).__name__}[/yellow]")
+    if result["status"] in {
+        "failed", "schedule_paused", "market_clock_unavailable", "account_scope_mismatch",
+        "live_authorization_unavailable", "lease_lost",
+    }:
+        raise typer.Exit(code=DISABLED)
+
+
 @exec_app.command("daemon")
 def daemon(
     interval: int = typer.Option(15, "--interval", help="Seconds between queue passes"),
     once: bool = typer.Option(False, "--once", help="Run a single pass and exit"),
+    fast_loop: bool = typer.Option(
+        False, "--fast-loop",
+        help="Evaluate owner-armed playbooks from a fenced market-data-only stream.",
+    ),
 ):
     """Always-on worker: Telegram approvals, expiries, sending approved orders."""
     import time as _time
@@ -1051,34 +1055,43 @@ def daemon(
         )
     from tradingagents.execution.runner import _maintain_protection
 
-    event_reanalysis_enabled = (
+    configured_event_reanalysis = (
         config.watch is not None
         and config.watch.event_reanalysis is not None
         and config.watch.event_reanalysis.enabled
     )
-    event_worker = None
-    if event_reanalysis_enabled:
+    if configured_event_reanalysis:
+        audit.append("legacy_event_reanalysis_migrated", {
+            "version": 1,
+            "setting": "watch.event_reanalysis.enabled",
+            "reason": "graph_retired",
+            "remediation": (
+                "Fresh events are scoped review events for tr_wait_for_trigger; "
+                "use an external operator client."
+            ),
+        })
+        console.print(
+            "Legacy event setting now creates scoped MCP review events; no internal analysis runs. "
+            "Protection and approved-order processing remain active."
+        )
+
+    fast_loop_runtime = None
+    if fast_loop:
         import atexit
 
-        from tradingagents.execution.reanalysis import SerialReanalysisWorker
+        from tradingagents.execution.fast_loop import FastLoopDaemon
 
-        def dispatch_event_job():
-            result = _dispatch_event_job(
-                config, broker, store, audit, policies, notifier, live,
+        try:
+            fast_loop_runtime = FastLoopDaemon(
+                broker=broker, config=config, store=store, audit=audit,
             )
-            if result not in {"completed", "no_job", "market_closed", "lease_held",
-                              "deferred", "disabled"}:
-                console.print(f"[yellow]Event reanalysis pass: {result}[/yellow]")
-            return result == "completed"
-
-        def event_worker_error(exc):
-            console.print(f"[yellow]Event reanalysis worker failed: {type(exc).__name__}[/yellow]")
-
-        event_worker = SerialReanalysisWorker(
-            dispatch_event_job, once=once, on_error=event_worker_error,
-        )
-        event_worker.start()
-        atexit.register(event_worker.shutdown, 5)
+            fast_loop_runtime.start()
+        except (RuntimeError, ValueError, OSError) as exc:
+            if fast_loop_runtime is not None:
+                fast_loop_runtime.close()
+            console.print(f"[red]Fast loop unavailable:[/red] {type(exc).__name__}")
+            raise typer.Exit(code=DISABLED) from None
+        atexit.register(fast_loop_runtime.close)
 
     while True:
         policy = policies.current()
@@ -1113,8 +1126,6 @@ def daemon(
                     )
             except Exception as exc:
                 console.print(f"[red]Watch pass failed:[/red] {exc}")
-            if event_worker is not None:
-                event_worker.wake()
             watch_next_due += watch_interval
             if _time.monotonic() >= watch_next_due:
                 audit.append(
@@ -1199,10 +1210,8 @@ def daemon(
         except Exception as exc:  # keep the worker alive; the next pass retries
             console.print(f"[red]Queue pass failed:[/red] {exc}")
         if once:
-            if event_worker is not None:
-                event_worker.wake()
-                event_worker.join()
-                event_worker.shutdown()
+            if fast_loop_runtime is not None:
+                fast_loop_runtime.close()
             return
         if protection_enabled:
             next_work = min(next_due, watch_next_due) if watch_enabled else next_due

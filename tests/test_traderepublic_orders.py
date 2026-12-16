@@ -65,6 +65,7 @@ def _intent(*, order_type="limit", side=OrderSide.BUY, limit_price=101):
         order_type=order_type,
         limit_price=limit_price,
         reference_price=100,
+        instrument_currency="USD",
         rating="Buy" if side == OrderSide.BUY else "Sell",
         sizing_source="manual",
         mode="live",

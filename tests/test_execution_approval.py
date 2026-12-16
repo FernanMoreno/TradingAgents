@@ -42,7 +42,8 @@ def test_live_auto_requires_separate_account_opt_in_and_policy_bounds():
         mode="auto", allow_live_auto=True, max_auto_notional=600, max_auto_pct=10,
         require_on_weak_evidence=True,
     )
-    assert needs_approval(_intent(qty=5, mode="live"), "strong", policy, LIMITS) == (False, "auto_mode")
+    verified = _intent(qty=5, mode="live").model_copy(update={"vote_agreement": 1.0})
+    assert needs_approval(verified, "strong", policy, LIMITS) == (False, "auto_mode")
     assert needs_approval(_intent(qty=7, mode="live"), "strong", policy, LIMITS) == (True, "above_notional")
     assert needs_approval(_intent(qty=5, mode="live"), "weak", policy, LIMITS) == (True, "weak_evidence")
 
@@ -54,23 +55,37 @@ def test_live_rules_still_require_the_explicit_auto_switch():
 
 @pytest.mark.unit
 def test_rules_small_strong_buy_goes_through():
-    policy = ApprovalPolicy(mode="rules", max_auto_notional=1000, max_auto_pct=5)
+    policy = ApprovalPolicy(
+        mode="rules", max_auto_notional=1000, max_auto_pct=5, min_auto_agreement=0,
+    )
     assert needs_approval(_intent(qty=5), "strong", policy, LIMITS) == (False, "within_rules")
 
 
 @pytest.mark.unit
 def test_rules_large_order_needs_approval_by_notional_and_pct():
-    policy = ApprovalPolicy(mode="rules", max_auto_notional=400, max_auto_pct=50)
+    policy = ApprovalPolicy(
+        mode="rules", max_auto_notional=400, max_auto_pct=50, min_auto_agreement=0,
+    )
     assert needs_approval(_intent(qty=5), "strong", policy, LIMITS) == (True, "above_notional")
-    policy = ApprovalPolicy(mode="rules", max_auto_notional=10000, max_auto_pct=4)
+    policy = ApprovalPolicy(
+        mode="rules", max_auto_notional=10000, max_auto_pct=4, min_auto_agreement=0,
+    )
     assert needs_approval(_intent(qty=5), "strong", policy, LIMITS) == (True, "above_pct")
 
 
 @pytest.mark.unit
 def test_rules_weak_evidence_buy_needs_approval_but_sells_do_not():
-    policy = ApprovalPolicy(mode="rules", max_auto_notional=10000, max_auto_pct=100)
+    policy = ApprovalPolicy(
+        mode="rules", max_auto_notional=10000, max_auto_pct=100, min_auto_agreement=0,
+    )
     assert needs_approval(_intent(), "weak", policy, LIMITS) == (True, "weak_evidence")
     assert needs_approval(_intent(side=OrderSide.SELL), "none", policy, LIMITS)[0] is False
+
+
+@pytest.mark.unit
+def test_positive_consensus_threshold_blocks_auto_without_verified_votes():
+    policy = ApprovalPolicy(mode="rules", min_auto_agreement=0.75)
+    assert needs_approval(_intent(), "strong", policy, LIMITS) == (True, "weak_consensus")
 
 
 @pytest.mark.unit

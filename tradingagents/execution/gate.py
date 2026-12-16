@@ -7,19 +7,21 @@ shrink an order; any check that cannot be satisfied rejects it.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
 from tradingagents.evidence.models import EvidenceSummary
+from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.config import ExecutionConfig
+from tradingagents.execution.earnings import assess
 from tradingagents.execution.models import (
     BrokerSnapshot,
     OrderIntent,
     OrderSide,
     ProtectionCapabilities,
 )
-from tradingagents.execution.risk import risk_context
+from tradingagents.execution.risk import currency_exposure, currency_of, group_value, risk_context
+from tradingagents.execution.session_clock import session_date
 from tradingagents.execution.store import ExecutionStore
 
 
@@ -28,10 +30,129 @@ class GateResult:
     ok: bool
     intent: OrderIntent
     reason: str | None = None
+    liquidity: dict | None = None  # {adv, pct, window_days} when the ADV limit was checked
+    earnings: dict | None = None  # {status, date, source, ...} when the blackout was checked
 
 
-def _reject(intent: OrderIntent, reason: str) -> GateResult:
-    return GateResult(ok=False, intent=intent, reason=reason)
+def _reject(intent: OrderIntent, reason: str, earnings: dict | None = None) -> GateResult:
+    return GateResult(ok=False, intent=intent, reason=reason, earnings=earnings)
+
+
+def _drawdown_block_reason(intent: OrderIntent, snapshot: BrokerSnapshot,
+                           config: ExecutionConfig, store: ExecutionStore,
+                           *, persist_observation: bool = True) -> str | None:
+    """Halt new buys once equity is ``max_drawdown_pct`` below its recorded peak.
+
+    The halt is persistent (cleared only by the operator reset) and never blocks
+    a sell. It does not use the kill switch, which would also block sells.
+    """
+    limit = config.limits.max_drawdown_pct
+    if limit is None:
+        return None
+    reducing = intent.side == OrderSide.SELL
+    if not snapshot.account_key:
+        return None if reducing else "max_drawdown_unverifiable"
+    if persist_observation:
+        state = store.observe_equity(snapshot.account_key, snapshot.account_mode, snapshot.equity, limit)
+    else:
+        state = store.drawdown_state(snapshot.account_key, snapshot.account_mode)
+        if state is None:
+            return None if reducing else "max_drawdown_unverifiable"
+        if not isinstance(snapshot.equity, (int, float)) or not math.isfinite(snapshot.equity):
+            return None if reducing else "max_drawdown_unverifiable"
+        projected = max(0.0, (state.peak - snapshot.equity) / state.peak * 100)
+        state = state.model_copy(update={
+            "equity": float(snapshot.equity),
+            "drawdown_pct": projected,
+            "halted": state.halted or projected >= limit,
+            "newly_halted": False,
+        })
+    if persist_observation and state.newly_halted:
+        AuditLog(store).append("drawdown_halt", {
+            "account_key": snapshot.account_key, "mode": snapshot.account_mode,
+            "peak": state.peak, "equity": state.equity,
+            "drawdown_pct": state.drawdown_pct, "limit_pct": limit,
+        }, intent_id=intent.intent_id)
+    if reducing:
+        return None
+    if not state.usable:
+        return "max_drawdown_unverifiable"
+    return "max_drawdown" if state.halted else None
+
+
+def _group_cut(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionConfig,
+               qty: int) -> tuple[str | None, int]:
+    """Keep a correlated group within its cap (spec 044): a (reject reason, quantity) pair."""
+    cap_pct = config.limits.max_group_pct
+    group = config.group_of(intent.ticker) if cap_pct is not None else None
+    if group is None:
+        return None, qty
+    current = group_value(snapshot, config.groups[group])
+    if current is None:
+        return "risk_data_incomplete", qty
+    room = config.limits.allocated_capital * cap_pct / 100 - current
+    qty = min(qty, math.floor(room / intent.limit_price))
+    return ("group_limit", qty) if qty <= 0 else (None, qty)
+
+
+def _currency_cut(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionConfig,
+                  qty: int) -> tuple[str | None, int]:
+    """Keep one non-base currency within its cap (spec 047): a (reject reason, quantity) pair."""
+    cap_pct = config.limits.max_currency_pct
+    if cap_pct is None:
+        return None, qty
+    currency = currency_of(snapshot, config.currencies, intent.ticker)
+    if currency is None:
+        return "risk_data_incomplete", qty
+    if currency == (snapshot.currency or "").strip().upper():
+        return None, qty  # the account's own currency carries no FX risk
+    exposure = currency_exposure(snapshot, config.currencies)
+    if exposure is None:
+        return "risk_data_incomplete", qty
+    room = config.limits.allocated_capital * cap_pct / 100 - exposure.get(currency, 0.0)
+    qty = min(qty, math.floor(room / intent.limit_price))
+    return ("currency_limit", qty) if qty <= 0 else (None, qty)
+
+
+def _adv_cut(intent: OrderIntent, config: ExecutionConfig, qty: int,
+             liquidity) -> tuple[str | None, int, dict | None]:
+    """Keep a buy within a share of average daily volume (spec 045); fail closed without data."""
+    pct = config.limits.max_adv_participation_pct
+    if pct is None:
+        return None, qty, None
+    window = config.limits.adv_window_days
+    adv = None
+    if liquidity is not None:
+        try:
+            adv = liquidity.adv(intent.ticker, intent.trade_date, window)
+        except Exception:
+            adv = None
+    if not isinstance(adv, (int, float)) or isinstance(adv, bool) or not math.isfinite(adv) or adv <= 0:
+        return "liquidity_data_unavailable", qty, None
+    qty = min(qty, math.floor(adv * pct / 100))
+    detail = {"adv": adv, "pct": pct, "window_days": window}
+    return ("adv_limit", qty, detail) if qty <= 0 else (None, qty, detail)
+
+
+def _earnings_cut(intent: OrderIntent, config: ExecutionConfig, qty: int,
+                  earnings) -> tuple[str | None, int, dict | None]:
+    """Block or halve a buy near a release (spec 046). Unknown dates never block."""
+    policy = config.earnings_blackout
+    if policy is None:
+        return None, qty, None
+    info = None
+    if earnings is not None:
+        try:
+            info = earnings.lookup(intent.ticker, intent.trade_date, policy.days_before)
+        except Exception:
+            info = None
+    detail = assess(info, intent.trade_date, policy)
+    if detail["status"] != "inside":
+        return None, qty, detail
+    if policy.action == "block":
+        return "earnings_blackout", qty, detail
+    qty = math.floor(qty * policy.fraction)
+    return ("earnings_blackout", qty, detail) if qty <= 0 else (None, qty, detail)
 
 
 def _watch_block_reason(intent: OrderIntent, snapshot: BrokerSnapshot,
@@ -42,11 +163,11 @@ def _watch_block_reason(intent: OrderIntent, snapshot: BrokerSnapshot,
         return None
     observed_at = snapshot.observed_at
     if observed_at is None:
-        observed_at = datetime.now(ZoneInfo("America/New_York")).timestamp()
+        observed_at = time.time()
     try:
-        session_date = datetime.fromtimestamp(observed_at, ZoneInfo("America/New_York")).date().isoformat()
+        session = session_date(observed_at, snapshot.session_timezone)
         conditions = store.active_watch_conditions(snapshot.account_key, snapshot.account_mode,
-                                                   session_date, intent.ticker)
+                                                   session, intent.ticker)
     except (ValueError, TypeError, OSError, OverflowError):
         return "watch_condition_unavailable"
     if any(row["condition_key"].startswith("ticker_loss:") for row in conditions):
@@ -63,7 +184,9 @@ def _watch_block_reason(intent: OrderIntent, snapshot: BrokerSnapshot,
 def evaluate(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionConfig,
              store: ExecutionStore, evidence: EvidenceSummary | None = None,
              apply_evidence: bool = True, live_enabled: bool = False,
-             protection_capabilities: ProtectionCapabilities | None = None) -> GateResult:
+             protection_capabilities: ProtectionCapabilities | None = None,
+             liquidity=None, earnings=None,
+             persist_drawdown_observation: bool = True) -> GateResult:
     """``evidence`` of None means it was not assessed, which counts as ``none``.
 
     A live account passes only when the caller confirmed live mode
@@ -86,10 +209,31 @@ def evaluate(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionCon
     if snapshot.day_pl <= -limits.allocated_capital * limits.max_daily_loss_pct / 100:
         store.activate_kill_switch("daily loss limit reached", activated_by="daily_loss")
         return _reject(intent, "max_daily_loss")
+    if intent.origin in {"agent", "shadow_agent"}:
+        account_scope = snapshot.account_key
+        if not isinstance(account_scope, str) or not account_scope:
+            return _reject(intent, "mandate_account_scope_unavailable")
+        mandate = store.active_agent_mandate(account_scope, snapshot.account_mode)
+        if mandate is None or mandate.mandate_id != intent.mandate_id:
+            return _reject(intent, "active_mandate_unavailable")
+        if mandate.revision != intent.mandate_revision:
+            return _reject(intent, "mandate_revision_changed")
+        if not intent.instrument_isin or not intent.exchange_id or (
+            intent.instrument_isin, intent.exchange_id
+        ) not in {(item.isin, item.exchange_id) for item in mandate.universe}:
+            return _reject(intent, "listing_outside_mandate")
+        if mandate.tier == "analyze":
+            return _reject(intent, "agent_tier_does_not_permit_order_requests")
     if snapshot.account_mode != "paper" and not (live_enabled and config.allow_live):
         return _reject(intent, "live_not_enabled")
     if snapshot.account_mode not in {"paper", "live"} or intent.mode != snapshot.account_mode:
         return _reject(intent, "account_mode_mismatch")
+    drawdown_block = _drawdown_block_reason(
+        intent, snapshot, config, store,
+        persist_observation=persist_drawdown_observation,
+    )
+    if drawdown_block is not None:
+        return _reject(intent, drawdown_block)
     watch_block = _watch_block_reason(intent, snapshot, config, store)
     if watch_block is not None:
         return _reject(intent, watch_block)
@@ -188,6 +332,19 @@ def evaluate(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionCon
             reason = "position_limit"
         return _reject(intent, reason)
 
+    group_reason, qty = _group_cut(intent, snapshot, config, qty)
+    if group_reason is not None:
+        return _reject(intent, group_reason)
+    currency_reason, qty = _currency_cut(intent, snapshot, config, qty)
+    if currency_reason is not None:
+        return _reject(intent, currency_reason)
+    adv_reason, qty, liquidity_detail = _adv_cut(intent, config, qty, liquidity)
+    if adv_reason is not None:
+        return _reject(intent, adv_reason)
+    earnings_reason, qty, earnings_detail = _earnings_cut(intent, config, qty, earnings)
+    if earnings_reason is not None:
+        return _reject(intent, earnings_reason, earnings_detail)
+
     # FR-033: new exposure without strong, corroborated evidence is cut or blocked.
     policy = config.evidence
     if apply_evidence and policy.enabled and (evidence is None or evidence.strength != "strong"):
@@ -200,4 +357,5 @@ def evaluate(intent: OrderIntent, snapshot: BrokerSnapshot, config: ExecutionCon
         # GTC entry remainders need durable expiry/recovery before this path can
         # be enabled. First-fill capability alone does not prove that lifecycle.
         return _reject(intent, "protection_entry_lifecycle_unsupported")
-    return GateResult(ok=True, intent=intent.model_copy(update={"qty": qty}))
+    return GateResult(ok=True, intent=intent.model_copy(update={"qty": qty}), liquidity=liquidity_detail,
+                      earnings=earnings_detail)

@@ -30,6 +30,7 @@ class FakeBroker:
                  account_key: str = "fake-paper",
                  position_costs: dict[str, float] | None = None,
                  position_avg_prices: dict[str, float] | None = None,
+                 position_instruments: dict[str, dict[str, str | None]] | None = None,
                  capabilities: ProtectionCapabilities | None = None):
         self.cash = cash
         self.equity = equity
@@ -39,6 +40,7 @@ class FakeBroker:
         supplied_costs = position_avg_prices if position_avg_prices is not None else position_costs
         self.position_costs = (dict(supplied_costs) if supplied_costs is not None
                                else dict.fromkeys(self.positions, 100.0))
+        self.position_instruments = dict(position_instruments or {})
         self._capabilities = capabilities or ProtectionCapabilities(position_stops=True, native_oto=True, ioc_limit_exit=True)
         self.mode = mode
         self.market_open = market_open
@@ -62,6 +64,13 @@ class FakeBroker:
                                            if order.status not in TERMINAL_ORDER_STATUSES],
                               market_open=self.market_open,
                               account_mode=self.mode, account_key=self.account_key,
+                              session_timezone=self.session_timezone,
+                              position_instruments=dict(self.position_instruments) or None,
+                              instrument_currencies={
+                                  symbol: instrument["currency"]
+                                  for symbol, instrument in self.position_instruments.items()
+                                  if instrument.get("currency")
+                              } or None,
                               position_avg_prices=dict(self.position_costs), observed_at=time.time())
 
     def capabilities(self) -> ProtectionCapabilities:

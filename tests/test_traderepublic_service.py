@@ -7,9 +7,14 @@ import pytest
 from tradingagents.execution.audit import AuditLog
 from tradingagents.execution.broker.fake import FakeBroker
 from tradingagents.execution.broker.port import BrokerUnknownResult
-from tradingagents.execution.broker.traderepublic.models import Candle, InstrumentIdentity
+from tradingagents.execution.broker.traderepublic.models import (
+    Candle,
+    InstrumentIdentity,
+    QuoteSnapshot,
+)
 from tradingagents.execution.broker.traderepublic.service import TradeRepublicService
 from tradingagents.execution.config import ExecutionConfig, HardLimits
+from tradingagents.execution.mandate import AgentMandate
 from tradingagents.execution.models import IntentState
 from tradingagents.execution.store import ExecutionStore
 
@@ -117,6 +122,30 @@ def test_preview_is_read_only_and_returns_quote_provenance(tmp_path):
     assert store.list_by_state(IntentState.PENDING_APPROVAL) == []
 
 
+def test_drawdown_preview_does_not_persist_peak_halt_or_audit(tmp_path):
+    base = _config()
+    config = base.model_copy(update={
+        "limits": base.limits.model_copy(update={"max_drawdown_pct": 10}),
+    })
+    broker = ServiceBroker(cash=1000, equity=850, market_open=True)
+    store = ExecutionStore(tmp_path / "state.db")
+    audit = AuditLog(store)
+    store.observe_equity("fake-paper", "paper", 1000, 10)
+    before_state = store.drawdown_state("fake-paper", "paper")
+    before_events = audit.events()
+    service = TradeRepublicService(broker=broker, config=config, store=store, audit=audit)
+
+    preview = service.preview_order(
+        isin="DE0007164600", exchange_id="LSX", side="buy", quantity=2,
+        order_type="limit", limit_price=100,
+    )
+
+    assert preview["gate"]["reason"] == "max_drawdown"
+    assert store.drawdown_state("fake-paper", "paper") == before_state
+    assert audit.events() == before_events
+    assert preview["gate"]["approved_quantity"] == 0
+
+
 def test_five_year_history_uses_max_then_clips_and_reports_coverage():
     instrument = InstrumentIdentity(
         isin="DE0007164600", exchange_id="LSX", ticker="SAP", currency="EUR"
@@ -128,6 +157,7 @@ def test_five_year_history_uses_max_then_clips_and_reports_coverage():
         for index in range(4383)
     ]
     requested_ranges = []
+    provider_runs = 0
 
     class HistoryProvider:
         async def instrument(self, isin, exchange_id=None):
@@ -139,7 +169,13 @@ def test_five_year_history_uses_max_then_clips_and_reports_coverage():
 
     provider = HistoryProvider()
     service = TradeRepublicService(broker=object(), max_candle_age_seconds=20 * 365 * 86400)
-    service._provider_call = lambda callback: asyncio.run(callback(provider))
+
+    def provider_call(callback):
+        nonlocal provider_runs
+        provider_runs += 1
+        return asyncio.run(callback(provider))
+
+    service._provider_call = provider_call
 
     result = service.candles("DE0007164600", range_="5y", exchange_id="LSX")
     analysis = service.analyze(
@@ -147,6 +183,7 @@ def test_five_year_history_uses_max_then_clips_and_reports_coverage():
     )
 
     assert requested_ranges == ["max", "max"]
+    assert provider_runs == 2
     assert result["requested_range"] == "5y"
     assert result["first_timestamp"] >= (
         bars[-1].timestamp - timedelta(days=1827)
@@ -250,13 +287,14 @@ def test_research_bundle_combines_account_favorites_and_candidate_evidence_witho
     }
     service.watchlists = lambda: [{"name": "Favorites", "items": [identity]}]
     service.instrument = lambda _isin, _exchange_id=None: identity
-    service.quote = lambda *_args, **_kwargs: {"last": {"price": 100}, "observed_at": "2026-01-08T12:00:00Z"}
-    service.candles = lambda *_args, **_kwargs: {
-        "candles": [{"timestamp": "2026-01-08T12:00:00Z", "close": 100}],
-        "first_timestamp": "2026-01-08T12:00:00Z", "as_of": "2026-01-08T12:00:00Z",
-        "count": 1, "source": "trade_republic",
+    service._quote_for_identity = lambda _identity: {
+        "last": {"price": 100}, "observed_at": "2026-01-08T12:00:00Z",
     }
-    service.analyze = lambda *_args, **_kwargs: {"indicators": {"rsi": 55.0}}
+    service._candles_for_identity = lambda *_args, **_kwargs: [
+        Candle(timestamp=datetime(2026, 1, 8, 12, tzinfo=timezone.utc), open=99, high=101,
+               low=98, close=100, volume=100, source="trade_republic")
+    ]
+    service._analyze_rows = lambda *_args, **_kwargs: {"indicators": {"rsi": 55.0}}
     service.research_news = lambda **_kwargs: {"items": [], "coverage_gaps": []}
     service.company_context = lambda *_args, **_kwargs: {
         "profile": {"status": "unavailable"}, "company_facts": {"items": []},
@@ -276,6 +314,81 @@ def test_research_bundle_combines_account_favorites_and_candidate_evidence_witho
     assert len(result["fingerprint"]) == 64
 
 
+def test_live_research_bundle_compact_mode_reuses_one_identity_and_history(monkeypatch):
+    from tradingagents.execution.broker.traderepublic import service as service_module
+
+    identity = InstrumentIdentity(
+        isin="DE0007164600", exchange_id="LSX", ticker="SAP", name="SAP SE",
+        currency="EUR", data_symbol="SAP",
+    )
+    now = datetime.now(timezone.utc)
+    bars = [
+        Candle(timestamp=now - timedelta(days=2 - index), open=100 + index,
+               high=102 + index, low=99 + index, close=101 + index,
+               volume=1000, source="trade_republic")
+        for index in range(3)
+    ]
+
+    class Provider:
+        identity_calls = 0
+        quote_calls = 0
+        candle_calls = 0
+
+        async def instrument(self, _isin, _exchange_id=None):
+            self.identity_calls += 1
+            return identity
+
+        async def quote_for_identity(self, selected_identity):
+            self.quote_calls += 1
+            assert selected_identity is identity
+            return QuoteSnapshot(
+                instrument=identity, bid=101, ask=103, last=102, observed_at=now,
+            )
+
+        async def candles(self, _isin, _range, _exchange_id=None):
+            self.candle_calls += 1
+            return bars
+
+    provider = Provider()
+    service = TradeRepublicService(broker=object())
+    service._provider_call = lambda callback: asyncio.run(callback(provider))
+    account_calls = []
+    favorite_calls = []
+    service.account_snapshot = lambda: account_calls.append(True) or {}
+    service.watchlists = lambda: favorite_calls.append(True) or []
+    monkeypatch.setattr(
+        service_module,
+        "build_research_news",
+        lambda **_kwargs: {"items": [], "coverage_gaps": []},
+    )
+    monkeypatch.setattr(
+        service_module,
+        "build_company_context",
+        lambda **_kwargs: {
+            "profile": {"status": "unavailable"}, "company_facts": {"items": []},
+            "filings": {"items": []}, "coverage_gaps": [],
+        },
+    )
+
+    result = service.research_bundle(
+        identity.isin,
+        identity.exchange_id,
+        range_="1y",
+        indicators=["rsi"],
+        include_history=False,
+        include_portfolio_context=False,
+    )
+
+    assert provider.identity_calls == 1
+    assert provider.quote_calls == 1
+    assert provider.candle_calls == 1
+    assert account_calls == []
+    assert favorite_calls == []
+    assert result["candidate"]["history"] == []
+    assert result["candidate"]["history_included"] is False
+    assert result["portfolio_context_included"] is False
+
+
 def test_cancel_request_is_staged_for_owner_and_preserves_partial_fill(tmp_path):
     broker = CancelServiceBroker(cash=1000, equity=1000, market_open=True)
     broker.cancel_order_row["status"] = "partiallyFilled"
@@ -293,6 +406,151 @@ def test_cancel_request_is_staged_for_owner_and_preserves_partial_fill(tmp_path)
     still_pending = service.dispatch_cancel_request(request["request_id"])
     assert still_pending["state"] == "pending_approval"
     assert broker.cancel_calls == []
+
+
+def test_operator_cancel_requires_mandate_decision_and_idempotency_key(tmp_path):
+    broker = CancelServiceBroker(cash=1000, equity=1000, market_open=True)
+    store = ExecutionStore(tmp_path / "state.db")
+    now = datetime.now(timezone.utc)
+    mandate = AgentMandate.model_validate({
+        "mandate_id": "mandate-cancel-1", "environment": "paper",
+        "account_scope": broker.snapshot().account_key,
+        "universe": [{"isin": "DE0007164600", "exchange_id": "LSX", "currency": "EUR"}],
+        "tier": "stage", "max_orders_per_session": 2, "max_notional_per_session": 500,
+        "valid_from": now - timedelta(minutes=1), "valid_until": now + timedelta(hours=1),
+        "max_wait_seconds": 20, "max_session_minutes": 60,
+    })
+    store.save_agent_mandate(mandate)
+    timestamp = now.isoformat()
+    store.append_decision_record("account", broker.snapshot().account_key, "paper", {
+        "decision_id": "decision-cancel-1", "as_of": timestamp, "created_at": timestamp,
+        "instruments": [{"isin": "DE0007164600", "exchange_id": "LSX"}],
+        "action": "buy", "thesis_summary": "Cancel the still-open entry after invalidation.",
+        "evidence_refs": [], "order_refs": [], "outcome": "pending",
+        "source_fingerprint": "fixture-context",
+    })
+    service = TradeRepublicService(
+        broker=broker, store=store, audit=AuditLog(store), operator_client="codex",
+    )
+
+    first = service.request_cancel_order(
+        broker.cancel_order_id, mandate_id=mandate.mandate_id,
+        decision_id="decision-cancel-1", client_request_id="cancel-request-1",
+    )
+    replay = service.request_cancel_order(
+        broker.cancel_order_id, mandate_id=mandate.mandate_id,
+        decision_id="decision-cancel-1", client_request_id="cancel-request-1",
+    )
+
+    assert first["state"] == "pending_approval"
+    assert first["mandate_id"] == mandate.mandate_id
+    assert first["client_request_id"] == "cancel-request-1"
+    assert replay["idempotent_replay"] is True
+    assert replay["request_id"] == first["request_id"]
+    assert broker.cancel_calls == []
+
+
+def test_mcp_operator_order_without_active_mandate_is_refused(tmp_path):
+    broker = ServiceBroker(cash=1000, equity=1000, market_open=True)
+    service = TradeRepublicService(
+        broker=broker, config=_config(), store=ExecutionStore(tmp_path / "state.db"),
+        operator_client="opencode",
+    )
+
+    with pytest.raises(PermissionError, match="active_mandate_unavailable"):
+        service.request_order(
+            isin="DE0007164600", exchange_id="LSX", side="buy", quantity=1,
+            order_type="limit", limit_price=100,
+        )
+
+
+def test_record_decision_acknowledges_scoped_review_events_atomically(tmp_path):
+    broker = ServiceBroker(cash=1000, equity=1000, market_open=True)
+    store = ExecutionStore(tmp_path / "state.db")
+    account_key = broker.snapshot().account_key
+    observed_at = time.time()
+    store.record_review_event(
+        account_key=account_key, mode="live", event_id="review-1",
+        isin="DE0007164600", exchange_id="LSX", reason="price invalidation",
+        observed_at=observed_at, expires_at=observed_at + 60,
+    )
+    service = TradeRepublicService(broker=broker, store=store)
+    service.account_snapshot = lambda: {
+        "account_key": account_key, "observed_at": datetime.now(timezone.utc).isoformat(),
+        "positions": [],
+    }
+
+    result = service.record_decision({
+        "decision_id": "decision-review-1", "action": "hold",
+        "thesis_summary": "Review the invalidation and preserve capital.",
+        "review_event_ids": ["review-1"],
+    })
+
+    assert result["acknowledged_event_ids"] == ["review-1"]
+    assert store.list_review_events(account_key, "live", now=time.time()) == []
+    records = store.list_decision_records(
+        "account", account_key, "live", as_of=datetime.now(timezone.utc).isoformat(),
+    )
+    assert records[0]["review_event_ids"] == ["review-1"]
+
+
+def test_record_decision_cannot_acknowledge_another_account_event(tmp_path):
+    broker = ServiceBroker(cash=1000, equity=1000, market_open=True)
+    store = ExecutionStore(tmp_path / "state.db")
+    observed_at = time.time()
+    store.record_review_event(
+        account_key="different-account", mode="live", event_id="review-other",
+        isin="DE0007164600", exchange_id="LSX", reason="price invalidation",
+        observed_at=observed_at, expires_at=observed_at + 60,
+    )
+    service = TradeRepublicService(broker=broker, store=store)
+    account_key = broker.snapshot().account_key
+    service.account_snapshot = lambda: {
+        "account_key": account_key, "observed_at": datetime.now(timezone.utc).isoformat(),
+        "positions": [],
+    }
+
+    with pytest.raises(ValueError, match="review_event_unavailable"):
+        service.record_decision({
+            "decision_id": "decision-review-other", "action": "hold",
+            "thesis_summary": "The event belongs to another account.",
+            "review_event_ids": ["review-other"],
+        })
+
+    assert store.list_decision_records(
+        "account", broker.snapshot().account_key, "live",
+        as_of=datetime.now(timezone.utc).isoformat(),
+    ) == []
+
+
+def test_review_event_acknowledgement_rolls_back_as_one_unit(tmp_path):
+    broker = ServiceBroker(cash=1000, equity=1000, market_open=True)
+    store = ExecutionStore(tmp_path / "state.db")
+    account_key = broker.snapshot().account_key
+    observed_at = time.time()
+    store.record_review_event(
+        account_key=account_key, mode="live", event_id="review-valid",
+        isin="DE0007164600", exchange_id="LSX", reason="price invalidation",
+        observed_at=observed_at, expires_at=observed_at + 60,
+    )
+    service = TradeRepublicService(broker=broker, store=store)
+    service.account_snapshot = lambda: {
+        "account_key": account_key, "observed_at": datetime.now(timezone.utc).isoformat(),
+        "positions": [],
+    }
+
+    with pytest.raises(ValueError, match="review_event_unavailable"):
+        service.record_decision({
+            "decision_id": "decision-partial-ack", "action": "hold",
+            "thesis_summary": "Do not save a partial event acknowledgement.",
+            "review_event_ids": ["review-valid", "review-missing"],
+        })
+
+    pending = store.list_review_events(account_key, "live", now=time.time())
+    assert [event["event_id"] for event in pending] == ["review-valid"]
+    assert store.list_decision_records(
+        "account", account_key, "live", as_of=datetime.now(timezone.utc).isoformat(),
+    ) == []
 
 
 def test_cancel_request_rejects_terminal_order_without_dispatch(tmp_path):

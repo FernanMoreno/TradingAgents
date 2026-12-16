@@ -32,6 +32,42 @@ def _fail(exc: SimulationError) -> None:
     raise typer.Exit(code=1) from None
 
 
+def _evaluation_progress(event: dict) -> None:
+    event_type = event.get("type")
+    if event_type == "review_started":
+        typer.echo(
+            f"Revisión {event['review_index']}/{event['review_count']} iniciada ({event['as_of']}).",
+            err=True,
+        )
+    elif event_type == "tool_completed":
+        tool = event["tool"].split("__")[-1]
+        important_tools = {
+            "tr_preview_order", "tr_request_order", "tr_request_cancel_order", "tr_record_decision",
+        }
+        if (
+            event.get("tool_count", 0) % 5 != 0
+            and event.get("status") != "failed"
+            and tool not in important_tools
+        ):
+            return
+        elapsed = event.get("duration_seconds")
+        duration = f" en {elapsed:.1f}s" if isinstance(elapsed, (int, float)) else ""
+        typer.echo(
+            f"  {event['tool_count']} herramientas; {tool}: {event['status']}{duration}.",
+            err=True,
+        )
+    elif event_type == "turn_running":
+        typer.echo(f"  Agente trabajando ({event['elapsed_seconds']:.0f}s)…", err=True)
+    elif event_type == "review_completed":
+        typer.echo(
+            f"Revisión {event['review_index']}/{event['review_count']} finalizada "
+            f"en {event['duration_seconds']:.1f}s ({event['tool_count']} herramientas).",
+            err=True,
+        )
+    elif event_type == "review_failed":
+        typer.echo(f"Revisión {event['review_index']} fallida.", err=True)
+
+
 @sim_app.command("validate")
 def validate(
     scenario: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),  # noqa: B008
@@ -65,6 +101,31 @@ def run(
     typer.echo(f"Report: {run_dir / 'report.json'}")
 
 
+@sim_app.command("replay")
+def replay(
+    scenario: Path = typer.Argument(..., exists=True, dir_okay=False, readable=True),  # noqa: B008
+    output_root: Path | None = typer.Option(None, "--output-root", help="Simulation output root."),  # noqa: B008
+    run_id: str | None = typer.Option(None, "--run-id", help="Unique output run name."),  # noqa: B008
+) -> None:
+    """Replay recorded decisions through the production sizing and risk gate, offline."""
+    from tradingagents.replay import run_replay
+
+    try:
+        run_dir = run_replay(scenario, output_root=output_root, run_id=run_id)
+        report = read_report(run_dir)
+    except SimulationError as exc:
+        _fail(exc)
+    metrics, replay_info = report["metrics"], report["replay"]
+    typer.echo(f"Replayed run: {run_dir}")
+    typer.echo(f"Equity: {metrics['initial_equity']:.2f} -> {metrics['final_equity']:.2f}")
+    typer.echo(f"Net result: {metrics['net_profit']:.2f} ({metrics['total_return_pct']:.4f}%)")
+    typer.echo(f"Orders: proposed {replay_info['orders_proposed']}, "
+               f"rejected by gate {metrics['gate_rejected_orders']}, filled {metrics['orders_filled']}")
+    typer.echo(f"Fees: {metrics['total_fees']:.2f}; max drawdown: {metrics['max_drawdown_pct']:.4f}%")
+    typer.echo(replay_info["contamination_label"])
+    typer.echo(f"Report: {run_dir / 'report.json'}")
+
+
 @sim_app.command("report")
 def report(
     run_directory: Path = typer.Argument(..., exists=True, file_okay=False, readable=True),  # noqa: B008
@@ -83,7 +144,10 @@ def evaluate_agent(
     output_root: Path | None = typer.Option(None, "--output-root", help="Evaluation output root."),  # noqa: B008
     run_id: str | None = typer.Option(None, "--run-id", help="Unique output run name."),  # noqa: B008
     model: str = typer.Option(
-        "sonnet", "--model", help="Model alias: sonnet, opus, haiku, or gpt-6-luna."
+        "sonnet", "--model", help="Claude alias, gpt-6-luna, or OpenCode provider/model."
+    ),
+    client: str = typer.Option(
+        "auto", "--client", help="Runner: auto, claude, codex, or opencode."
     ),
     effort: str = typer.Option("medium", "--effort", help="Reasoning effort: low, medium, high, xhigh, or max."),
     max_steps: int = typer.Option(10, "--max-steps", min=1, max=1000,
@@ -106,12 +170,14 @@ def evaluate_agent(
     end_date: str | None = typer.Option(None, "--end-date", help="Last evaluation date, inclusive."),
 ) -> None:
     """Evaluate a model through the blind, local Trade Republic MCP over time."""
-    if no_cost_limit and model != "gpt-6-luna":
-        _fail(SimulationError("--no-cost-limit is only supported with --model gpt-6-luna"))
+    opencode_without_limit = client == "opencode" and no_cost_limit
+    codex_without_limit = model == "gpt-6-luna" and client in {"auto", "codex"} and no_cost_limit
+    if no_cost_limit and not (opencode_without_limit or codex_without_limit):
+        _fail(SimulationError("--no-cost-limit requires Codex gpt-6-luna or --client opencode"))
     if no_cost_limit and max_budget_usd is not None:
         _fail(SimulationError("--max-budget-usd cannot be combined with --no-cost-limit"))
-    if model == "gpt-6-luna" and not no_cost_limit:
-        _fail(SimulationError("gpt-6-luna requires explicit --no-cost-limit"))
+    if ((model == "gpt-6-luna" and client in {"auto", "codex"}) or client == "opencode") and not no_cost_limit:
+        _fail(SimulationError("Codex and OpenCode require explicit --no-cost-limit"))
     effective_budget = None if no_cost_limit else (
         max_budget_usd if max_budget_usd is not None else 2.0
     )
@@ -121,6 +187,7 @@ def evaluate_agent(
             output_root=output_root,
             run_id=run_id,
             model=model,
+            client=client,
             effort=effort,
             max_steps=max_steps,
             every_n_bars=every_n_bars,
@@ -129,6 +196,7 @@ def evaluate_agent(
             min_turn_budget_usd=min_turn_budget_usd if effective_budget is not None else 0.0,
             start_date=start_date,
             end_date=end_date,
+            progress_callback=_evaluation_progress,
         )
         saved_report = read_agent_evaluation(run_dir)
     except (SimulationError, ValueError) as exc:
