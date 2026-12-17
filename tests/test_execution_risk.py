@@ -85,6 +85,25 @@ def test_partial_fill_reserves_only_remaining_buy_qty(store):
     assert result.ok and result.intent.qty == 1
 
 
+def test_quote_estimated_portfolio_values_do_not_authorize_risk_increasing_buys(store):
+    from tradingagents.execution.risk import risk_context
+
+    snapshot = _snapshot(
+        positions={"AAPL": 2},
+        position_values={"AAPL": 400},
+        position_values_estimated=True,
+        equity_estimated=True,
+    )
+
+    context = risk_context(snapshot, "AAPL", 100)
+    outcome = evaluate(_intent(), snapshot, _config(), store)
+
+    assert context["orders_complete"] is True
+    assert context["complete"] is False
+    assert outcome.ok is False
+    assert outcome.reason == "risk_data_incomplete"
+
+
 @pytest.mark.parametrize("status", ["pending_cancel", "pending_replace", "suspended", "held", "done_for_day"])
 def test_nonterminal_status_retains_reservation(store, status):
     result = evaluate(_intent(), _snapshot(open_orders=[_order(status=status)]), _config(), store)

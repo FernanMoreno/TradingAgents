@@ -46,6 +46,7 @@ class InstrumentIdentity(BaseModel):
     ticker: str
     name: str | None = None
     currency: str | None = None
+    listing_currency: str | None = None
     data_symbol: str | None = None
 
     @field_validator("isin")
@@ -64,7 +65,7 @@ class InstrumentIdentity(BaseModel):
             raise ValueError("instrument exchange id is invalid")
         return normalized
 
-    @field_validator("ticker", "currency", "data_symbol")
+    @field_validator("ticker", "currency", "listing_currency", "data_symbol")
     @classmethod
     def _normalize_symbols(cls, value: str | None) -> str | None:
         return value.upper() if value is not None else value
@@ -76,11 +77,11 @@ class InstrumentIdentity(BaseModel):
             raise ValueError("instrument ticker is required")
         return value
 
-    @field_validator("currency")
+    @field_validator("currency", "listing_currency")
     @classmethod
     def _valid_currency(cls, value: str | None) -> str | None:
         if value is not None and not re.fullmatch(r"[A-Z]{3}", value):
-            raise ValueError("instrument currency must be a three-letter ISO code")
+            raise ValueError("instrument currencies must be three-letter ISO codes")
         return value
 
 
@@ -236,6 +237,8 @@ class PositionSnapshot(BaseModel):
     instrument: InstrumentIdentity
     quantity: Decimal
     current_value: MoneyAmount | None = None
+    current_value_source: Literal["broker_reported", "fresh_listing_quote"] | None = None
+    current_value_observed_at: datetime | None = None
     average_price: MoneyAmount | None = None
 
 
@@ -263,6 +266,7 @@ class AccountSnapshot(BaseModel):
     observed_at: datetime
     account_key: str | None = None
     equity: MoneyAmount | None = None
+    equity_is_estimated: bool = False
     day_pl: MoneyAmount | None = None
     source: str = "trade_republic"
 
@@ -278,6 +282,8 @@ class QuoteSnapshot(BaseModel):
     bid: Decimal
     ask: Decimal
     last: Decimal | None = None
+    currency: str | None = None
+    last_observed_at: datetime | None = None
     observed_at: datetime
     source: str = "trade_republic"
 
@@ -285,6 +291,10 @@ class QuoteSnapshot(BaseModel):
     def _valid_spread(self):
         if self.bid <= 0 or self.ask <= 0 or self.ask < self.bid:
             raise ValueError("quote is invalid or crossed")
+        if self.last is not None and self.last <= 0:
+            raise ValueError("quote last price must be positive")
+        if self.currency is not None and not re.fullmatch(r"[A-Z]{3}", self.currency):
+            raise ValueError("quote currency must be a three-letter ISO code")
         return self
 
 

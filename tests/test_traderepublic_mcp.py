@@ -174,6 +174,31 @@ def test_mcp_runs_blocking_service_methods_outside_the_async_tool_loop():
     asyncio.run(scenario())
 
 
+def test_mcp_account_snapshot_preserves_additive_valuation_provenance():
+    class ValuationService(StubService):
+        def account_snapshot(self):
+            return {
+                "source": "trade_republic",
+                "equity_is_estimated": True,
+                "positions": [{
+                    "current_value_source": "fresh_listing_quote",
+                    "current_value_observed_at": "2026-12-17T00:00:00Z",
+                    "instrument": {"listing_currency": "EUR"},
+                }],
+            }
+
+    server = create_server(ValuationService())
+
+    async def scenario():
+        _, payload = await server.call_tool("tr_account_snapshot", {})
+        assert payload["equity_is_estimated"] is True
+        assert payload["positions"][0]["current_value_source"] == "fresh_listing_quote"
+        assert payload["positions"][0]["current_value_observed_at"] == "2026-12-17T00:00:00Z"
+        assert payload["positions"][0]["instrument"]["listing_currency"] == "EUR"
+
+    asyncio.run(scenario())
+
+
 def test_search_mcp_schema_lists_supported_asset_filters_and_etf_mapping():
     server = create_server(StubService())
 

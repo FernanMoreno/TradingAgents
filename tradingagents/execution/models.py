@@ -176,9 +176,11 @@ class BrokerSnapshot(BaseModel):
 
     cash: float
     equity: float
+    equity_estimated: bool = False
     day_pl: float = 0.0
     positions: dict[str, float] = Field(default_factory=dict)
     position_values: dict[str, float] | None = None
+    position_values_estimated: bool = False
     open_orders: list[BrokerOrder] | None = None
     market_open: bool
     account_mode: str

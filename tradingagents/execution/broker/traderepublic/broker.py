@@ -247,6 +247,7 @@ class TradeRepublicBroker:
                     "isin": row.instrument.isin,
                     "exchange_id": row.instrument.exchange_id,
                     "currency": row.instrument.currency,
+                    "listing_currency": row.instrument.listing_currency,
                     "data_symbol": row.instrument.data_symbol,
                 }
                 for row in account.positions
@@ -310,9 +311,14 @@ class TradeRepublicBroker:
             return BrokerSnapshot(
                 cash=float(account.available_cash.amount),
                 equity=float(account.equity.amount) if account.equity is not None else float("nan"),
+                equity_estimated=account.equity_is_estimated,
                 day_pl=float(account.day_pl.amount) if account.day_pl is not None else float("nan"),
                 positions=positions,
                 position_values=position_values,
+                position_values_estimated=position_values is not None and any(
+                    row.current_value_source == "fresh_listing_quote"
+                    for row in account.positions
+                ),
                 open_orders=orders if complete else None,
                 market_open=bool(clock["is_open"]),
                 account_mode="live",

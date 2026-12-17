@@ -66,6 +66,7 @@ def test_provider_normalizes_cash_positions_orders_and_watchlists():
     assert snapshot.available_cash.amount == 700
     assert snapshot.positions[0].instrument.isin == "US0378331005"
     assert snapshot.positions[0].quantity == 2
+    assert snapshot.positions[0].current_value_source == "broker_reported"
     assert snapshot.orders == []
     assert watchlists[0].name == "Favorites"
     assert watchlists[0].items[0].data_symbol == "AAPL"
@@ -181,6 +182,207 @@ def test_provider_keeps_position_when_average_buy_in_currency_is_ambiguous():
     assert snapshot.positions[0].average_price is None
     assert snapshot.positions[0].current_value is None
     assert snapshot.equity is None
+
+
+def test_provider_marks_missing_stock_value_with_fresh_exact_listing_quote():
+    class QuoteValuationClient(FixtureTRClient):
+        ticker_calls = []
+
+        async def portfolio(self):
+            return {"categories": [{"categoryType": "stocksAndETFs", "positions": [{
+                "isin": "US0378331005",
+                "netSize": "2",
+                "averageBuyIn": "180.00",
+                "instrumentType": "stock",
+            }]}]}
+
+        async def instrument(self, isin):
+            return {
+                "isin": isin,
+                "shortName": "Apple",
+                "tickerSymbol": "AAPL",
+                "currency": "USD",
+                "notionalCurrency": "USD",
+                "exchangeIds": ["LSX", "XETR"],
+                "listings": [
+                    {"slug": "LSX", "currencyId": "EUR"},
+                    {"slug": "XETR", "currencyId": "EUR"},
+                    {"slug": "NASDAQ", "currencyId": "USD"},
+                ],
+            }
+
+        async def ticker(self, isin, exchange_id=None):
+            self.ticker_calls.append((isin, exchange_id))
+            return {
+                "bid": {"price": "199.90", "time": 1_700_000_000},
+                "ask": {"price": "200.10", "time": 1_700_000_000},
+                "last": {"price": "200.00", "time": 1_700_000_000},
+            }
+
+    async def scenario():
+        client = QuoteValuationClient()
+        snapshot = await TradeRepublicProvider(
+            client, now=lambda: 1_700_000_005,
+        ).account_snapshot()
+        return client, snapshot
+
+    client, snapshot = asyncio.run(scenario())
+    position = snapshot.positions[0]
+
+    assert position.current_value.amount == Decimal("400.00")
+    assert position.current_value.currency == "EUR"
+    assert position.current_value_source == "fresh_listing_quote"
+    assert position.current_value_observed_at.timestamp() == 1_700_000_000
+    assert position.instrument.currency is None
+    assert position.average_price is None
+    assert snapshot.equity.amount == Decimal("1400")
+    assert snapshot.equity_is_estimated is True
+    assert client.ticker_calls == [("US0378331005", "LSX")]
+
+
+def _valuation_client(*, listings=None, instrument_type="stock", last_time=1_700_000_000,
+                      last_price="200", second_instrument_type=None):
+    class ValuationClient(FixtureTRClient):
+        def __init__(self):
+            self.ticker_calls = []
+
+        async def portfolio(self):
+            positions = [{
+                "isin": "US0378331005",
+                "netSize": "2",
+                "averageBuyIn": "180.00",
+                "instrumentType": instrument_type,
+            }]
+            if second_instrument_type:
+                positions.append({
+                    "isin": "US0378331005",
+                    "netSize": "1",
+                    "instrumentType": second_instrument_type,
+                })
+            return {"categories": [{"categoryType": "stocksAndETFs", "positions": positions}]}
+
+        async def instrument(self, isin):
+            return {
+                "isin": isin,
+                "shortName": "Apple",
+                "tickerSymbol": "AAPL",
+                "currency": "USD",
+                "notionalCurrency": "USD",
+                "exchangeIds": ["LSX"],
+                "listings": listings if listings is not None else [
+                    {"slug": "LSX", "currencyId": "EUR"},
+                ],
+            }
+
+        async def ticker(self, isin, exchange_id=None):
+            self.ticker_calls.append((isin, exchange_id))
+            quote = {
+                "bid": {"price": "199.90", "time": 1_700_000_000},
+                "ask": {"price": "200.10", "time": 1_700_000_000},
+            }
+            if last_price is not None:
+                quote["last"] = {"price": last_price, "time": last_time}
+            return quote
+
+    return ValuationClient()
+
+
+@pytest.mark.parametrize("last_time", [1_699_999_000, 1_700_000_100])
+def test_provider_leaves_stale_or_future_quote_valuation_unknown(last_time):
+    async def scenario():
+        client = _valuation_client(last_time=last_time)
+        snapshot = await TradeRepublicProvider(
+            client, now=lambda: 1_700_000_005,
+        ).account_snapshot()
+        return client, snapshot
+
+    client, snapshot = asyncio.run(scenario())
+
+    assert snapshot.positions[0].current_value is None
+    assert snapshot.equity is None
+    assert snapshot.orders == []
+    assert len(client.ticker_calls) == 1
+
+
+def test_provider_does_not_guess_currency_for_duplicate_exact_listing_matches():
+    client = _valuation_client(listings=[
+        {"slug": "LSX", "currencyId": "EUR"},
+        {"slug": "LSX", "currencyId": "CHF"},
+    ])
+
+    async def scenario():
+        return await TradeRepublicProvider(
+            client, now=lambda: 1_700_000_005,
+        ).account_snapshot()
+
+    snapshot = asyncio.run(scenario())
+
+    assert snapshot.positions[0].instrument.listing_currency is None
+    assert snapshot.positions[0].current_value is None
+    assert snapshot.equity is None
+    assert client.ticker_calls == []
+
+
+def test_provider_ignores_malformed_exact_listing_currency():
+    client = _valuation_client(listings=[{"slug": "LSX", "currencyId": "EURO"}])
+
+    async def scenario():
+        return await TradeRepublicProvider(
+            client, now=lambda: 1_700_000_005,
+        ).account_snapshot()
+
+    snapshot = asyncio.run(scenario())
+
+    assert snapshot.positions[0].instrument.listing_currency is None
+    assert snapshot.positions[0].current_value is None
+    assert snapshot.equity is None
+    assert client.ticker_calls == []
+
+
+def test_provider_does_not_quote_unsupported_or_special_term_positions():
+    client = _valuation_client(instrument_type="derivative")
+
+    async def scenario():
+        return await TradeRepublicProvider(
+            client, now=lambda: 1_700_000_005,
+        ).account_snapshot()
+
+    snapshot = asyncio.run(scenario())
+
+    assert snapshot.positions[0].current_value is None
+    assert snapshot.equity is None
+    assert client.ticker_calls == []
+
+
+def test_provider_keeps_equity_unknown_if_any_position_cannot_be_valued():
+    client = _valuation_client(second_instrument_type="derivative")
+
+    async def scenario():
+        return await TradeRepublicProvider(
+            client, now=lambda: 1_700_000_005,
+        ).account_snapshot()
+
+    snapshot = asyncio.run(scenario())
+
+    assert snapshot.positions[0].current_value.amount == Decimal("400")
+    assert snapshot.positions[1].current_value is None
+    assert snapshot.equity is None
+
+
+def test_provider_keeps_account_read_when_quote_last_is_missing_or_nonpositive():
+    cases = [(None, 1_700_000_000), ("0", 1_700_000_000), ("200", None)]
+    for last_price, last_time in cases:
+        client = _valuation_client(last_price=last_price, last_time=last_time)
+
+        async def scenario(client=client):
+            return await TradeRepublicProvider(
+                client, now=lambda: 1_700_000_005,
+            ).account_snapshot()
+
+        snapshot = asyncio.run(scenario())
+        assert snapshot.positions[0].current_value is None
+        assert snapshot.equity is None
+        assert snapshot.orders == []
 
 
 def test_provider_keeps_explicit_average_buy_in_currency_without_instrument_currency():

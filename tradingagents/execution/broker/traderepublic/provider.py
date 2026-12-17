@@ -117,6 +117,39 @@ def _instrument_currency(data: dict, core: dict) -> str | None:
     return None
 
 
+def _listing_currency(data: dict, exchange_id: str | None) -> str | None:
+    """Return currency only when one listing explicitly matches this exchange."""
+    if not exchange_id or not isinstance(data.get("listings"), list):
+        return None
+    exchange = exchange_id.strip().upper()
+    exchanges = data.get("exchangeIds")
+    if isinstance(exchanges, list):
+        known_exchanges = {
+            str(item.get("slug") or item.get("id") or "").strip().upper()
+            if isinstance(item, dict) else str(item).strip().upper()
+            for item in exchanges
+        }
+        if known_exchanges and exchange not in known_exchanges:
+            return None
+    matches = []
+    for listing in data["listings"]:
+        if not isinstance(listing, dict):
+            continue
+        listing_exchange = _first(
+            listing, "exchangeId", "exchange", "exchange_id", "slug",
+        )
+        if isinstance(listing_exchange, str) and listing_exchange.strip().upper() == exchange:
+            matches.append(_currency_code(_first(
+                listing, "currency", "currencyId", "currencyCode",
+            )))
+    if len(matches) != 1:
+        return None
+    currency = matches[0]
+    if currency is None or len(currency) != 3 or not currency.isascii() or not currency.isalpha():
+        return None
+    return currency
+
+
 def _order_type(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -175,12 +208,14 @@ def _instrument(raw: Any, *, fallback_isin: str | None = None,
         default=_first(core, "shortName", "name"),
     )
     currency = _instrument_currency(data, core)
+    listing_currency = _listing_currency(data, str(exchange))
     if not ticker:
         raise ValueError("Trade Republic instrument ticker is missing")
     return InstrumentIdentity(
         isin=str(isin), exchange_id=str(exchange), ticker=str(ticker),
         name=str(name) if name else None,
         currency=currency,
+        listing_currency=listing_currency,
         data_symbol=str(_first(data, "dataSymbol", "data_symbol", default=ticker)),
     )
 
@@ -431,6 +466,7 @@ class TradeRepublicProvider:
             item = _mapping(raw, "position")
             identity_raw = item.get("instrument") if isinstance(item.get("instrument"), dict) else item
             fallback_isin = _first(item, "isin", "instrumentId")
+            instrument_loaded = False
             try:
                 instrument = _instrument(
                     identity_raw,
@@ -441,6 +477,7 @@ class TradeRepublicProvider:
                 if not fallback_isin or not hasattr(self.client, "instrument"):
                     raise
                 instrument = await self.instrument(str(fallback_isin))
+                instrument_loaded = True
             quantity = parse_decimal(
                 _first(item, "quantity", "size", "qty", "netSize"), "position quantity",
             )
@@ -450,7 +487,36 @@ class TradeRepublicProvider:
             average_raw = _first(
                 item, "averagePrice", "averageEntryPrice", "avgPrice", "averageBuyIn",
             )
-            current_value = _money(value_raw, "position value", fallback_currency=total_cash.currency) if value_raw is not None else None
+            current_value = None
+            current_value_source = None
+            current_value_observed_at = None
+            if value_raw is not None:
+                current_value = _money(
+                    value_raw, "position value", fallback_currency=total_cash.currency,
+                )
+                current_value_source = "broker_reported"
+            else:
+                asset_type = str(item.get("instrumentType") or "").strip().lower()
+                unit_priced = asset_type in {"stock", "fund", "etf", "crypto", "cryptocurrency"}
+                has_special_terms = item.get("bondInfo") is not None or item.get("derivativeInfo") is not None
+                if (unit_priced and not has_special_terms and not instrument.listing_currency
+                        and not instrument_loaded and hasattr(self.client, "instrument")):
+                    instrument = await self.instrument(instrument.isin, instrument.exchange_id)
+                    instrument_loaded = True
+                if unit_priced and not has_special_terms and instrument.listing_currency:
+                    try:
+                        quote = await self.quote_for_identity(instrument)
+                    except Exception:
+                        # Quote enrichment is optional; preserve the account read and unknown value.
+                        quote = None
+                    if (quote is not None and quote.last is not None and quote.currency
+                            and quote.last_observed_at is not None):
+                        current_value = MoneyAmount(
+                            amount=quantity * quote.last,
+                            currency=quote.currency,
+                        )
+                        current_value_source = "fresh_listing_quote"
+                        current_value_observed_at = quote.last_observed_at
             average_price = _optional_money(
                 average_raw, "average price", fallback_currency=instrument.currency,
             )
@@ -458,6 +524,8 @@ class TradeRepublicProvider:
                 instrument=instrument,
                 quantity=quantity,
                 current_value=current_value,
+                current_value_source=current_value_source,
+                current_value_observed_at=current_value_observed_at,
                 average_price=average_price,
             ))
 
@@ -478,6 +546,9 @@ class TradeRepublicProvider:
                 break
             equity_amount += position.current_value.amount
         equity = MoneyAmount(amount=equity_amount, currency=total_cash.currency) if equity_complete else None
+        equity_is_estimated = equity is not None and any(
+            position.current_value_source == "fresh_listing_quote" for position in positions
+        )
 
         day_pl = None
         direct_pl = _first(cash_raw, "dayPL", "dailyPnl", "dayProfitLoss", "dailyProfitLoss")
@@ -501,6 +572,7 @@ class TradeRepublicProvider:
             observed_at=datetime.fromtimestamp(float(self.now()), timezone.utc),
             account_key=account_key,
             equity=equity,
+            equity_is_estimated=equity_is_estimated,
             day_pl=day_pl,
         )
 
@@ -639,8 +711,11 @@ class TradeRepublicProvider:
         if isinstance(last_raw, dict) and last_raw.get("price") is not None:
             last = parse_decimal(last_raw["price"], "last")
         stamp = None
+        last_observed_at = None
         if isinstance(last_raw, dict):
             stamp = _first(last_raw, "time", "timestamp")
+            if stamp is not None:
+                last_observed_at = _timestamp(stamp, "last quote")
         if stamp is None:
             stamp = _first(ask_entry, "time", "timestamp", default=_first(bid_entry, "time", "timestamp"))
         observed_at = _timestamp(stamp, "quote")
@@ -652,6 +727,8 @@ class TradeRepublicProvider:
             bid=bid,
             ask=ask,
             last=last,
+            currency=instrument.listing_currency,
+            last_observed_at=last_observed_at,
             observed_at=observed_at,
         )
 

@@ -87,6 +87,8 @@ def risk_context(snapshot: BrokerSnapshot, ticker: str, reference_price: float) 
                                (snapshot.cash, snapshot.equity, snapshot.day_pl))
                        and all(_finite(qty) for qty in snapshot.positions.values()))
     complete = orders_complete and snapshot.position_values is not None
+    if snapshot.position_values_estimated or snapshot.equity_estimated:
+        complete = False
     complete = complete and all(_finite(value) for value in
                                 (snapshot.cash, snapshot.equity, reference_price)) and reference_price > 0
     capital_used = 0.0
